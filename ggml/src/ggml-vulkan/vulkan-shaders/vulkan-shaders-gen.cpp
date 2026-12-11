@@ -1159,6 +1159,13 @@ void process_shaders() {
     std::map<std::string, std::string> li_dict = {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}, {"DATA_A_IQ4_NL", "1"}};
     string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict);
 
+    // Kitty packed K. No variant axes: the page ABI fixes G=D=128 and boost=16.
+    std::map<std::string, std::string> kitty_dict;
+    string_to_spv("kitty_pack", "kitty_pack.comp", kitty_dict);
+
+// Kitty packed V. Fixed 128-channel affine group per token, no variant axes.
+string_to_spv("kitty_v_pack", "kitty_v_pack.comp", kitty_dict);
+
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
 
     string_to_spv("gated_delta_net_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));

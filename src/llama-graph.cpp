@@ -762,6 +762,15 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
 
     this->mctx = mctx;
 
+    // Kitty K bakes absolute token positions into its copy/pack nodes (view byte
+    // offsets and group indices cannot be graph inputs), and the raw-window
+    // boundary moves with every token. A reused graph would replay the writes of
+    // the step that built it, so refuse reuse entirely for that cache type.
+    // Kitty V packs with absolute destination positions in the same way.
+    if (mctx && (mctx->type_k() == GGML_TYPE_KITTY || mctx->type_v() == GGML_TYPE_KITTY_V)) {
+        return false;
+    }
+
     bool res = true;
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
@@ -3220,8 +3229,49 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream, q->nb[1], q->nb[2], q->nb[2]*(q->ne[2]/n_stream), 0);
 
     q = ggml_permute(ctx0, q, 0, 2, 1, 3);
+    ggml_tensor * k_unpermuted = k;
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
+
+    // A permute node does not inherit op_params, so Kitty's region offsets must
+    // be re-attached to the permuted K - that is the tensor the backend reads.
+    if (k->type == GGML_TYPE_KITTY) {
+        // The raw window is a function of the cached token count: it always
+        // covers the last one or two 128-token groups, which is the boundary the
+        // accessor tests as pos + raw_len >= KV.
+        uint32_t sink_off = 0;
+        uint32_t raw_off  = 0;
+        uint32_t raw_len  = 0;
+
+        if (!ggml_kitty_get_regions(k_unpermuted, &sink_off, &raw_off, &raw_len)) {
+            // A no_alloc cache is only used to size the graph; nothing executes.
+            GGML_ASSERT(k_unpermuted->data == nullptr && "Kitty K view is missing region offsets");
+        } else {
+            // The accessor tests `pos + raw_len >= KV`, where KV is the extent of
+            // the K tensor handed to attention - the whole cache capacity, not
+            // the number of cached tokens. The raw window itself is the last one
+            // or two 128-token groups of the *cached* tokens, so the value pushed
+            // has to absorb the unused tail: KV - rl_pushed must equal the
+            // position where the raw window starts.
+            const uint32_t n_kv_kitty = (uint32_t) k_unpermuted->ne[2];
+
+            uint32_t used = 0;
+            if (ubatch.pos != nullptr && ubatch.n_tokens > 0 &&
+                    (ubatch.n_tokens == 1 || ubatch.pos[1] != ubatch.pos[0])) {
+                used = (uint32_t) ubatch.pos[ubatch.n_tokens - 1] + 1;
+            }
+            used = std::min(used, n_kv_kitty);
+
+            const uint32_t raw_used = used <= 32 ? 0 :
+                                      used < 288 ? used - 32 :
+                                      128 + ((used - 32) % 128);
+
+            raw_len = raw_used + (n_kv_kitty - used);
+
+            ggml_kitty_set_regions(k_unpermuted, sink_off, raw_off, raw_len);
+            ggml_kitty_copy_regions(k, k_unpermuted);
+        }
+    }
 
     ggml_tensor * cur;
 
@@ -3555,8 +3605,8 @@ ggml_tensor * llm_graph_context::build_attn(
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
 
-            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+            mctx_cur->cpy_k_expand(ctx0, k_cur, k_idxs, il, ubatch, gf);
+            mctx_cur->cpy_v_expand(ctx0, v_cur, v_idxs, il, ubatch, gf);
         }
 
         k = mctx_cur->get_k(ctx0, il);
@@ -3566,7 +3616,10 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+    // Kitty: order the attention after this layer's K write (no-op otherwise).
+    ggml_tensor * kq_mask_ord = mctx_cur->kitty_mask_dep(ctx0, il, kq_mask);
+
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_ord, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
@@ -3638,7 +3691,7 @@ ggml_tensor * llm_graph_context::build_attn(
     {
         const auto & k_idxs = inp->get_k_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        mctx_cur->cpy_k_expand(ctx0, k_cur, k_idxs, il, ubatch, gf);
     }
 
     const auto & kq_mask = inp->self_attn_mask.raw;
@@ -3742,7 +3795,7 @@ ggml_tensor * llm_graph_context::build_attn(
     if (k_cur) {
         const auto & k_idxs = inp->get_k_idxs_mla();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        mctx_cur->cpy_k_expand(ctx0, k_cur, k_idxs, il, ubatch, gf);
     }
 
     // top_k indexes the cells, and the indexer mask of the same type is built the same way
@@ -3844,13 +3897,13 @@ static ggml_tensor * build_attn_iswa_impl(
     if (store_kv && k_cur) {
         const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        mctx_cur->cpy_k_expand(ctx0, k_cur, k_idxs, il, gctx.ubatch, gf);
     }
 
     if (store_kv && v_cur) {
         const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        mctx_cur->cpy_v_expand(ctx0, v_cur, v_idxs, il, gctx.ubatch, gf);
     }
 
     ggml_tensor * q = q_cur;
@@ -3938,7 +3991,7 @@ ggml_tensor * llm_graph_context::build_attn(
     if (k_cur) {
         const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        mctx_cur->cpy_k_expand(ctx0, k_cur, k_idxs, il, ubatch, gf);
     }
 
     const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw : inp->self_attn_mask.raw;

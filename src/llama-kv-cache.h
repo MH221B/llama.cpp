@@ -168,6 +168,29 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const;
+
+    // The tensor the attention should read V from in the graph being built.
+    // Stock caches return the cache tensor; Kitty V returns the pack node of the
+    // current ubatch so the attention has a real data edge to the write that
+    // produced the values it reads.
+    virtual ggml_tensor * get_v_storage_attn(int32_t il) const;
+    ggml_tensor * get_k_pages  (int32_t il) const;
+    ggml_tensor * get_k_sink   (int32_t il) const;
+    ggml_tensor * get_k_raw    (int32_t il) const;
+    ggml_tensor * get_k_carry  (int32_t il, int which) const;
+
+    // Kitty: the K write for layer `il` is not a graph ancestor of the attention
+    // node that reads the same buffer, so the backend is free to run attention
+    // first (measured: with a 32-token ubatch the FA node sits at index 27 and
+    // the sink write at 37, so ubatch 0 attended to a zeroed sink). Return a
+    // mask tensor that depends on this layer's K write, which makes the write an
+    // ancestor of FLASH_ATTN_EXT and orders the two unambiguously.
+    // For every other cache type the mask is returned unchanged.
+    virtual ggml_tensor * kitty_mask_dep(ggml_context * ctx, int32_t il, ggml_tensor * mask) const;
+
+    // Drop any per-build state that refers to tensors of the previous graph.
+    virtual void kitty_prepare_graph() const {}
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -211,8 +234,25 @@ public:
     ggml_tensor * get_v_scale(int32_t il) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
-    ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
+    // virtual: a cache with a page-major K layout (Kitty) must replace the store
+    // path, but the graph binds llama_kv_cache_context, so the override has to
+    // happen through this class rather than a separate memory implementation.
+    virtual ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
+
+    // Expand the K store into the graph. The default implementation expands the
+    // single node cpy_k() returns. A page-major cache needs several independent
+    // nodes (pages, sinks, raw ring) and ggml graph expansion only walks the
+    // parents of the tensor it is given, so the expansion point has to be
+    // explicit rather than the return value of cpy_k().
+    virtual void cpy_k_expand(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs,
+                              int32_t il, const slot_info & sinfo, const llama_ubatch & ubatch, ggml_cgraph * gf) const;
+
+    // Same shape of hook for V. Stock caches write V with ggml_set_rows and the
+    // default implementation just expands cpy_v; Kitty V needs the ubatch to
+    // know the destination positions, so it overrides this.
+    virtual void cpy_v_expand(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs,
+                              int32_t il, const slot_info & sinfo, const llama_ubatch & ubatch, ggml_cgraph * gf) const;
 
     //
     // preparation API
@@ -275,6 +315,10 @@ private:
     const llama_model & model;
     const llama_hparams & hparams;
 
+    // Compute the Kitty sink/raw region offsets from buffer pointers if they are
+    // not set yet. Returns false when the cache has no allocated K storage.
+    bool ensure_kitty_regions(int32_t ikv) const;
+
     struct kv_layer {
         // layer index in the model
         // note: can be different from the layer index in the KV cache
@@ -291,6 +335,21 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        // Kitty: F16 attention sinks and the raw (unpacked) ring. Both live in
+        // the same backend buffer as the packed pages, because flash attention
+        // addresses them by byte offset from K. k is a view over k_pages, whose
+        // storage is page-major.
+        ggml_tensor * k_pages = nullptr;
+        ggml_tensor * k_sink  = nullptr;
+        ggml_tensor * k_raw   = nullptr;
+        // Linear staging for the 128-token group being filled. The raw ring
+        // cannot serve as the pack source: a ubatch large enough to overwrite a
+        // ring slot that still holds the group's first tokens destroys it
+        // before the group completes. Two buffers alternating per ubatch, so a
+        // group that straddles an ubatch boundary is packed from the buffer the
+        // previous ubatch filled, which this graph never writes.
+        ggml_tensor * k_carry[2] = { nullptr, nullptr };
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -447,6 +506,22 @@ public:
     //   - v_idxs [n_tokens] or [n_tokens*n_embd_v_gqa] depending if V cache is transposed
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
+
+    // see llama_kv_cache::cpy_k_expand
+    void cpy_k_expand(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs,
+                      int32_t il, const llama_ubatch & ubatch, ggml_cgraph * gf) const;
+
+    // see llama_kv_cache::cpy_v_expand
+    void cpy_v_expand(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs,
+                      int32_t il, const llama_ubatch & ubatch, ggml_cgraph * gf) const;
+
+    // see llama_kv_cache::kitty_mask_dep
+    ggml_tensor * kitty_mask_dep(ggml_context * ctx, int32_t il, ggml_tensor * mask) const;
+
+    // llama_memory_context_i
+    void prepare_graph() const override {
+        kv->kitty_prepare_graph();
+    }
 
     // create destination indices for each head of the current batch for where it would be written in the KV cache
     // the indices address the global KV cache (not per stream) - this is not relevant for the user of this API, but

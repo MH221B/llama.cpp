@@ -430,6 +430,17 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    if (op->op != GGML_OP_KITTY_PACK) {
+        if (op->type == GGML_TYPE_KITTY) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] && op->src[i]->type == GGML_TYPE_KITTY) {
+                return false;
+            }
+        }
+    }
+
     // check extra buffer types
     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
     for (int i = 0; i < 4; i++) {

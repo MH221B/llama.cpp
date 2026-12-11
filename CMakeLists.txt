@@ -236,6 +236,12 @@ add_subdirectory(src)
 # utils, programs, examples and tests
 #
 
+# Kitty test tools build against the in-tree core unless the caller points
+# LLAMA_KITTY_DIR somewhere else.
+if (NOT LLAMA_KITTY_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/kitty/kitty_format.h")
+    set(LLAMA_KITTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/kitty")
+endif()
+
 add_subdirectory(vendor)
 
 if (LLAMA_BUILD_COMMON)

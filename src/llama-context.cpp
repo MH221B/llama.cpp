@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -1841,6 +1842,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = nullptr;
         res->reset();
 
+        if (mctx) {
+            mctx->prepare_graph();
+        }
+
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
@@ -1881,6 +1886,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ret = status;
         return nullptr;
     }
+
 
     ret = GGML_STATUS_SUCCESS;
 
@@ -3064,6 +3070,10 @@ ggml_cgraph * llama_context::graph_reserve(
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
 
     res->reset();
+
+    if (mctx) {
+        mctx->prepare_graph();
+    }
 
     auto * gf = model.build_graph(gparams);
 
@@ -4367,6 +4377,10 @@ void llama_context::opt_epoch_iter(
             gf_res_prev_active = nullptr;
             res->reset();
 
+            if (mctx) {
+                mctx->prepare_graph();
+            }
+
             auto * gf = model.build_graph(gparams);
 
             struct ggml_context * ctx_compute_opt;
@@ -4592,6 +4606,19 @@ llama_context * llama_init_from_model(
             LLAMA_LOG_ERROR("%s: quantized V cache requires flash_attn to be enabled\n", __func__);
             return nullptr;
         }
+    }
+
+    // Kitty K and Kitty V are different formats with different layout and storage
+    // paths; neither can stand in for the other side of the cache.
+    if (params.type_k == GGML_TYPE_KITTY_V) {
+        LLAMA_LOG_ERROR("%s: %s is a V-only cache type and cannot be used for K\n",
+                __func__, ggml_type_name(params.type_k));
+        return nullptr;
+    }
+    if (params.type_v == GGML_TYPE_KITTY) {
+        LLAMA_LOG_ERROR("%s: %s is a K-only cache type and cannot be used for V\n",
+                __func__, ggml_type_name(params.type_v));
+        return nullptr;
     }
 
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {

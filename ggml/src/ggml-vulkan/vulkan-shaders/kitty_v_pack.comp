@@ -1,0 +1,104 @@
+#version 450
+
+// Packs F16 V rows into per-token 2-bit affine blocks (GGML_TYPE_KITTY_V).
+//
+// One workgroup per (position, head); invocation index == channel.
+//
+// Input layout is the natural ggml one, [D, n_stage, n_heads]:
+//   element(c, row, h) at  c + row*128 + h*n_stage*128
+// so token `t` of this dispatch is stage row t.
+//
+// Output block for (pos, head) is 36 bytes = 9 words:
+//   words 0..7  2-bit codes, channel c at word c/16, bits 2*(c%16)
+//   word  8     scale | zero << 16   (both binary16, round-to-nearest-even)
+// with x = (q - zero) * scale and every q = 0 for a constant row.
+//
+// Byte-identical to kitty::encode_values in the CPU format core.
+
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer Input { uint input_data[]; };
+layout(binding = 1) writeonly buffer Vblock { uint v_data[]; };
+layout(push_constant) uniform Params {
+    uint first_pos;    // destination position of this dispatch's first token
+    uint n_stage;      // stage rows per head
+    uint n_heads;
+} p;
+
+shared float xs[128];
+shared uint  qs[128];
+shared float los[128];
+shared float his[128];
+
+uint half_rte(float x) {
+    uint bits = floatBitsToUint(x);
+    uint sign = (bits >> 16u) & 0x8000u;
+    uint exponent = (bits >> 23u) & 255u;
+    uint mantissa = bits & 0x7fffffu;
+    if (exponent == 255u) return sign | 0x7c00u | (mantissa != 0u ? 0x200u : 0u);
+    int e = int(exponent) - 112;
+    if (e >= 31) return sign | 0x7c00u;
+    uint shift = e <= 0 ? uint(14 - e) : 13u;
+    if (shift > 24u) return sign;
+    uint m = e <= 0 ? (mantissa | 0x800000u) : mantissa;
+    uint rounded = m >> shift;
+    uint remainder = m & ((1u << shift) - 1u);
+    uint halfway = 1u << (shift - 1u);
+    if (remainder > halfway || (remainder == halfway && (rounded & 1u) != 0u)) ++rounded;
+    return sign | (e <= 0 ? rounded : (uint(e) << 10u) + rounded);
+}
+
+float get_input(uint c) {
+    // stage rows are this ubatch's own output: row 0 is its first token
+    const uint idx = c + gl_WorkGroupID.x * 128u + gl_WorkGroupID.y * p.n_stage * 128u;
+    // the flat index is even only when c is even, because the row stride (128)
+    // and the head stride (n_stage*128) are both even
+    vec2 v = unpackHalf2x16(input_data[idx / 2u]);
+    return (c & 1u) == 0u ? v.x : v.y;
+}
+
+void main() {
+    uint c = gl_LocalInvocationIndex;
+    uint h = gl_WorkGroupID.y;
+    uint base = ((p.first_pos + gl_WorkGroupID.x) * p.n_heads + h) * 9u;
+
+    float x = get_input(c);
+    xs[c] = x;
+    los[c] = x;
+    his[c] = x;
+    barrier();
+
+    float lo = los[0];
+    float hi = his[0];
+    for (uint i = 1u; i < 128u; ++i) {
+        lo = min(lo, los[i]);
+        hi = max(hi, his[i]);
+    }
+
+    precise float raw_scale = lo == hi ? 0.0 : (hi - lo) / 3.0;
+    precise float raw_zero  = lo == hi ? lo : -lo / raw_scale;
+    uint sb = half_rte(raw_scale);
+    uint zb = half_rte(raw_zero);
+    float s = unpackHalf2x16(sb).x;
+    float z = unpackHalf2x16(zb).x;
+
+    // A constant row stores scale 0 and all-zero codes (the decoder returns the
+    // stored zero), exactly like the CPU encoder.
+    uint q = 0u;
+    if (lo != hi) {
+        precise float value = x / s + z;
+        q = uint(roundEven(clamp(value, 0.0, 3.0)));
+    }
+    qs[c] = q;
+    barrier();
+
+    if (c % 16u == 0u) {
+        uint word = qs[c] | (qs[c + 1u] << 2u) | (qs[c + 2u] << 4u) | (qs[c + 3u] << 6u) |
+                    (qs[c + 4u] << 8u) | (qs[c + 5u] << 10u) | (qs[c + 6u] << 12u) | (qs[c + 7u] << 14u) |
+                    (qs[c + 8u] << 16u) | (qs[c + 9u] << 18u) | (qs[c + 10u] << 20u) | (qs[c + 11u] << 22u) |
+                    (qs[c + 12u] << 24u) | (qs[c + 13u] << 26u) | (qs[c + 14u] << 28u) | (qs[c + 15u] << 30u);
+        v_data[base + c / 16u] = word;
+    }
+    if (c == 0u) {
+        v_data[base + 8u] = sb | (zb << 16u);
+    }
+}

@@ -95,6 +95,11 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
+
+    // called immediately before a compute graph is built against this context.
+    // The ggml context behind the graph is recycled from one build to the next,
+    // so any state that refers to graph tensors has to be dropped here.
+    virtual void prepare_graph() const {}
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

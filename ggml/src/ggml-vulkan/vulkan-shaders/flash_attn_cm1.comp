@@ -372,7 +372,7 @@ void main() {
                             uint coord = kcol * k_stride * BLOCK_SIZE_K + 4 * d;
                             uint ib = coord / BLOCK_SIZE_K;
                             uint iqs = (coord % BLOCK_SIZE_K);
-                            K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
+                            K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K, kcol);
                         } else
 #endif
                         {
@@ -431,7 +431,7 @@ void main() {
                                 uint coord = kcol * k_stride * BLOCK_SIZE_K + d * 16 + col_vec * 4;
                                 uint ib = coord / BLOCK_SIZE_K;
                                 uint iqs = (coord % BLOCK_SIZE_K);
-                                K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
+                                K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K, kcol);
                             } else
 #endif
                             {
@@ -572,7 +572,7 @@ void main() {
                             uint coord = v_row * v_stride * BLOCK_SIZE_V + 4 * d;
                             uint ib = coord / BLOCK_SIZE_V;
                             uint iqs = (coord % BLOCK_SIZE_V);
-                            V_Tf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
+                            V_Tf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V, v_row);
                         } else
 #endif
                         {
@@ -636,7 +636,7 @@ void main() {
                     if (kv_active && v_col < HSV) {
 #if !defined(BFLOAT16)
                         if (USE_DECODE_V) {
-                            kvsh[row * vsh_stride + col] = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
+                            kvsh[row * vsh_stride + col] = dequantize4(ib, iqs, v_offset, BINDING_IDX_V, v_row);
                         } else
 #endif
                         {

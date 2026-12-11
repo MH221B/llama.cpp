@@ -144,9 +144,14 @@ struct vk_flash_attn_push_constants {
     uint32_t nb01;
     uint32_t nb02;
     uint32_t nb03;
-    uint32_t nb11;
-    uint32_t nb12;
-    uint32_t nb13;
+    // Kitty: K has no meaningful strides (page-major, addressed by absolute
+    // position), so these three slots carry the region layout instead. The
+    // struct is exactly at the 128-byte push-constant limit, which is why they
+    // are unioned rather than appended.
+    union {
+        struct { uint32_t nb11, nb12, nb13; };
+        struct { uint32_t kitty_sink_off, kitty_raw_off, kitty_raw_len; };
+    };
     uint32_t nb21;
     uint32_t nb22;
     uint32_t nb23;
@@ -802,6 +807,24 @@ struct vk_op_lightning_indexer_push_constants {
 };
 
 static_assert(sizeof(vk_op_lightning_indexer_push_constants) <= 128);
+
+struct vk_op_kitty_pack_push_constants {
+    uint32_t boost;
+    uint32_t n_stage;
+    uint32_t first_token;
+    uint32_t first_page;
+    uint32_t n_heads;
+};
+
+static_assert(sizeof(vk_op_kitty_pack_push_constants) <= 128);
+
+struct vk_op_kitty_v_pack_push_constants {
+    uint32_t first_pos;
+    uint32_t n_stage;
+    uint32_t n_heads;
+};
+
+static_assert(sizeof(vk_op_kitty_v_pack_push_constants) <= 128);
 
 struct vk_op_gated_delta_net_push_constants {
     uint32_t H;

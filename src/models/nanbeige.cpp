@@ -1,5 +1,8 @@
 #include "models.h"
 
+#include <cstdlib>
+#include <cstring>
+
 void llama_model_nanbeige::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
@@ -87,6 +90,38 @@ llama_model_nanbeige::graph::graph(const llm_graph_params & params) :
     const int n_phys  = nb.n_layer_phys > 0 ? nb.n_layer_phys : (int) n_layer;
     const int n_loops = nb.n_loops > 0 ? nb.n_loops : 1;
 
+    // LoopCD (arXiv:2610.02185): guide the final prediction away from the state
+    // after the first recurrent pass. Two guidance spaces:
+    //   hidden : h' = h_R + omega * (h_R - h_1)   before the coda norm, no extra
+    //            output pass (zero overhead).
+    //   logits : z' = z_R + omega * (z_R - z_1)   needs one extra coda+head pass
+    //            over h_1 (LoopCD-Logits).
+    // Enabled by LLAMA_NANBEIGE_LOOPCD=<omega> (0 or unset disables it);
+    // LLAMA_NANBEIGE_LOOPCD_MODE selects hidden (default) or logits.
+    static const float loopcd_omega = [] {
+        const char * env = std::getenv("LLAMA_NANBEIGE_LOOPCD");
+        return env ? std::strtof(env, nullptr) : 0.0f;
+    }();
+
+    // 0 = hidden, 1 = logits, 2 = reference-only (diagnostic: serves z_1)
+    static const int loopcd_mode = [] {
+        const char * env = std::getenv("LLAMA_NANBEIGE_LOOPCD_MODE");
+        if (!env) return 0;
+        if (std::strcmp(env, "logits") == 0) return 1;
+        if (std::strcmp(env, "ref")    == 0) return 2;
+        return 0;
+    }();
+
+    // Logical layer whose state is the reference (1-based). 0 = end of the first
+    // recurrent pass. The paper's Huginn result needs a post-burn-in reference
+    // (h_6 rather than h_1), so this is configurable.
+    static const int loopcd_ref_layer = [] {
+        const char * env = std::getenv("LLAMA_NANBEIGE_LOOPCD_REF");
+        return env ? std::atoi(env) : 0;
+    }();
+
+    ggml_tensor * loopcd_ref = nullptr;
+
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
@@ -153,6 +188,19 @@ llama_model_nanbeige::graph::graph(const llm_graph_params & params) :
 
         inpL = cur;
 
+        if (loopcd_omega != 0.0f && loopcd_ref == nullptr) {
+            const bool ref_here = loopcd_ref_layer > 0
+                ? (il + 1 == loopcd_ref_layer)
+                : (n_loops > 1 && ((il + 1) % n_phys) == 0 &&
+                   (il + 1) < n_layer && !nb.skip_loop_final_norm);
+            if (ref_here) {
+                // Residual-stream state at the reference depth, before any coda
+                // norm (arXiv:2610.02185 Eq. 2 combines pre-coda states).
+                // Reduced to the output rows when only some tokens are decoded.
+                loopcd_ref = inp_out_ids ? ggml_get_rows(ctx0, inpL, inp_out_ids) : inpL;
+            }
+        }
+
         if (n_loops > 1 &&
             ((il + 1) % n_phys) == 0 &&
             (il + 1) < n_layer &&
@@ -165,11 +213,40 @@ llama_model_nanbeige::graph::graph(const llm_graph_params & params) :
 
     cur = inpL;
 
+    const bool loopcd_on = loopcd_omega != 0.0f && loopcd_ref != nullptr;
+
+    if (loopcd_on && loopcd_mode == 0) {
+        // Hidden variant: h' = h_R + omega * (h_R - h_1), combined before the
+        // coda norm so the coda runs exactly once.
+        cur = ggml_add(ctx0, cur,
+                ggml_scale(ctx0, ggml_sub(ctx0, cur, loopcd_ref), loopcd_omega));
+        cb(cur, "loopcd_hidden", -1);
+    }
+
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
+
+    if (loopcd_on && loopcd_mode >= 1) {
+        // The reference state needs its own coda norm and head pass; that extra
+        // pass is the whole cost of the logit space.
+        ggml_tensor * ref = build_norm(loopcd_ref, model.output_norm, NULL, LLM_NORM_RMS, -1);
+        ref = build_lora_mm(model.output, ref);
+        if (loopcd_mode == 2) {
+            // Diagnostic: serve the first-pass prediction alone, so its distance
+            // from the final prediction can be measured.
+            cur = ref;
+            cb(cur, "loopcd_ref_logits", -1);
+        } else {
+            // Logits variant: z' = z_R + omega * (z_R - z_1).
+            cur = ggml_add(ctx0, cur,
+                    ggml_scale(ctx0, ggml_sub(ctx0, cur, ref), loopcd_omega));
+            cb(cur, "loopcd_logits", -1);
+        }
+    }
+
     res->t_logits = cur;
 }

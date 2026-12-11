@@ -33,6 +33,73 @@ layout (binding = 2) readonly buffer V_PACKED_IQ4_NL { block_iq4_nl_packed16 dat
 layout (binding = 1) readonly buffer K_PACKED_BF16 { u16vec4 data[]; } k_packed_bf16;
 layout (binding = 2) readonly buffer V_PACKED_BF16 { u16vec4 data[]; } v_packed_bf16;
 
+#ifdef FA_KV_ROWS_SHMEM
+layout (binding = 1) readonly buffer K_PACKED_KITTY { uint data[]; } k_packed_kitty;
+
+#define FA_DEQUANT4_KITTY(BUF) {                                                         \
+    uint kitty_pos = kv_pos;                                                              \
+    uint kitty_c = iqs;                                                                   \
+    uint kitty_h = ik2;                                                                   \
+    uint kitty_H = p.nek2;                                                                \
+    FLOAT_TYPEV4 kitty_out;                                                               \
+    if (kitty_pos < 32u) {                                                                \
+        uint w = (p.nb11 >> 2) + ((kitty_pos * kitty_H + kitty_h) * 128u + kitty_c) / 2u; \
+        vec2 lo = unpackHalf2x16(BUF.data[w]);                                            \
+        vec2 hi = unpackHalf2x16(BUF.data[w + 1u]);                                       \
+        kitty_out = FLOAT_TYPEV4(lo.x, lo.y, hi.x, hi.y);                                 \
+    } else if (kitty_pos + p.nb13 >= KV) {                                                \
+        uint slot = kitty_pos % 256u;                                                     \
+        uint w = (p.nb12 >> 2) + ((slot * kitty_H + kitty_h) * 128u + kitty_c) / 2u;      \
+        vec2 lo = unpackHalf2x16(BUF.data[w]);                                            \
+        vec2 hi = unpackHalf2x16(BUF.data[w + 1u]);                                       \
+        kitty_out = FLOAT_TYPEV4(lo.x, lo.y, hi.x, hi.y);                                 \
+    } else {                                                                             \
+        uint page = (kitty_pos - 32u) / 128u;                                             \
+        uint lane = (kitty_pos - 32u) % 128u;                                             \
+        uint base = (page * kitty_H + kitty_h) * 1312u;                                   \
+        for (uint j = 0u; j < 4u; ++j) {                                                 \
+            uint c = kitty_c + j;                                                         \
+            vec2 sp = unpackHalf2x16(BUF.data[base + c / 2u]);                            \
+            vec2 zp = unpackHalf2x16(BUF.data[base + 64u + c / 2u]);                      \
+            float s = ((c & 1u) == 0u) ? sp.x : sp.y;                                    \
+            float z = ((c & 1u) == 0u) ? zp.x : zp.y;                                    \
+            uint slot = (BUF.data[base + 128u + c / 4u] >> (8u * (c & 3u))) & 255u;       \
+            uint dense = BUF.data[base + 160u + c * 8u + lane / 16u];                    \
+            uint sprs = slot < 16u ? BUF.data[base + 1184u + slot * 8u + lane / 16u] : 0u; \
+            uint sh = 2u * (lane & 15u);                                                  \
+            uint q = ((dense >> sh) & 3u) | (((sprs >> sh) & 3u) << 2u);                 \
+            kitty_out[j] = FLOAT_TYPE((s == 0.0) ? z : (float(q) - z) * s);               \
+        }                                                                                \
+    }                                                                                    \
+    return kitty_out;                                                                    \
+}
+#endif
+
+// Kitty V: one 36-byte affine block per (position, head). The generic V
+// coordinate path gives ib = pos*n_heads + head (BLOCK_SIZE_V is 128, so a
+// 4-channel load never spills into the next block) and iqs = channel, which is
+// exactly what the layout needs. Words 0..7 hold the 2-bit codes (channel c at
+// word c/16, bits 2*(c%16)); word 8 holds scale | zero << 16.
+layout (binding = 2) readonly buffer V_PACKED_KITTY_V { uint data[]; } v_packed_kitty_v;
+
+#define FA_DEQUANT4_KITTY_V(BUF) {                                                \
+    uint kitty_vb = a_offset + ib;                                                \
+    uint kitty_vc = iqs;                                                          \
+    uint kitty_vsz = BUF.data[kitty_vb * 9u + 8u];                                \
+    FLOAT_TYPE kitty_vs = FLOAT_TYPE(unpackHalf2x16(kitty_vsz).x);                \
+    FLOAT_TYPE kitty_vz = FLOAT_TYPE(unpackHalf2x16(kitty_vsz).y);                \
+    uint kitty_vw = BUF.data[kitty_vb * 9u + kitty_vc / 16u];                     \
+    uint kitty_vsh = 2u * (kitty_vc % 16u);                                       \
+    if (kitty_vs == FLOAT_TYPE(0.0)) {                                            \
+        return FLOAT_TYPEV4(kitty_vz);                                            \
+    }                                                                             \
+    return FLOAT_TYPEV4(                                                          \
+        (FLOAT_TYPE((kitty_vw >> (kitty_vsh + 0u)) & 3u) - kitty_vz) * kitty_vs,  \
+        (FLOAT_TYPE((kitty_vw >> (kitty_vsh + 2u)) & 3u) - kitty_vz) * kitty_vs,  \
+        (FLOAT_TYPE((kitty_vw >> (kitty_vsh + 4u)) & 3u) - kitty_vz) * kitty_vs,  \
+        (FLOAT_TYPE((kitty_vw >> (kitty_vsh + 6u)) & 3u) - kitty_vz) * kitty_vs); \
+}
+
 // Q4_1 and Q5_1 packed32 views: aliased to the same memory as the packed16
 // views, used by the MMQ K-side hot path for fast 4-uint loads.
 layout (binding = 1) readonly buffer K_PACKED_Q4_1_P32 { block_q4_1_packed32 data[]; } k_packed_q4_1_p32;
@@ -118,9 +185,12 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
 #define FA_DEQUANT4_BF16(BUF) \
     return FLOAT_TYPEV4(bf16_to_fp32(uvec4(BUF.data[(a_offset + ib) / 4])));
 
-FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
+FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx, uint kv_pos) {
     if (binding_idx == BINDING_IDX_K) {
         switch (FaTypeK) {
+#ifdef FA_KV_ROWS_SHMEM
+            case GGML_TYPE_KITTY: FA_DEQUANT4_KITTY(k_packed_kitty)
+#endif
             case GGML_TYPE_F32:  FA_DEQUANT4_F32 (k_packed_f32)
             case GGML_TYPE_Q4_0: FA_DEQUANT4_Q4_0(k_packed_q4_0)
             case GGML_TYPE_Q4_1: FA_DEQUANT4_Q4_1(k_packed_q4_1)
@@ -140,6 +210,7 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_Q8_0: FA_DEQUANT4_Q8_0(v_packed_q8_0)
             case GGML_TYPE_IQ4_NL: FA_DEQUANT4_IQ4_NL(v_packed_iq4_nl)
             case GGML_TYPE_BF16: FA_DEQUANT4_BF16(v_packed_bf16)
+            case GGML_TYPE_KITTY_V: FA_DEQUANT4_KITTY_V(v_packed_kitty_v)
         }
     }
     return FLOAT_TYPEV4(0);

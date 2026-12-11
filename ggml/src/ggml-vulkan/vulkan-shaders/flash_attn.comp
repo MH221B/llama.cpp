@@ -298,7 +298,7 @@ void main() {
                             uint coord = kcol * k_stride * BLOCK_SIZE_K + 4 * d;
                             uint ib = coord / BLOCK_SIZE_K;
                             uint iqs = (coord % BLOCK_SIZE_K);
-                            K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
+                            K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K, kcol);
                         } else {
                             K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d]);
                         }
@@ -354,7 +354,7 @@ void main() {
                         uint coord = kcol * k_stride * BLOCK_SIZE_K + 4 * (d * D_split + d_tid);
                         uint ib = coord / BLOCK_SIZE_K;
                         uint iqs = (coord % BLOCK_SIZE_K);
-                        K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
+                        K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K, kcol);
                     } else {
                         K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid]);
                     }
@@ -380,7 +380,7 @@ void main() {
                         uint coord = kcol * k_stride * BLOCK_SIZE_K + 4 * (d * D_split + d_tid);
                         uint ib = coord / BLOCK_SIZE_K;
                         uint iqs = (coord % BLOCK_SIZE_K);
-                        K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
+                        K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K, kcol);
                     } else {
                         K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid]);
                     }
@@ -542,7 +542,7 @@ void main() {
                             uint coord = vcol * v_stride * BLOCK_SIZE_V + 4 * d;
                             uint ib = coord / BLOCK_SIZE_V;
                             uint iqs = (coord % BLOCK_SIZE_V);
-                            V_Tf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
+                            V_Tf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V, vcol);
                         } else {
                             V_Tf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d]);
                         }
@@ -575,7 +575,7 @@ void main() {
                     uint coord = vcol * v_stride * BLOCK_SIZE_V + 4 * (d * D_split + d_tid);
                     uint ib = coord / BLOCK_SIZE_V;
                     uint iqs = (coord % BLOCK_SIZE_V);
-                    Vf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
+                    Vf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V, vcol);
                 } else {
                     Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d * D_split + d_tid]);
                 }

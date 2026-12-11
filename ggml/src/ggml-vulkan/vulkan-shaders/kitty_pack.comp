@@ -1,0 +1,115 @@
+#version 450
+
+// Packs complete 128-token groups of F16 K rows into packed Kitty K pages.
+//
+// One workgroup per (page, head). Invocation index == channel.
+//
+// Input layout is the natural ggml one, [D, n_stage, n_heads]:
+//   element(c, row, h) at  c + row*128 + h*n_stage*128
+// so for a group whose first stage row is row0, token t of the group is at
+// row0 + t.
+//
+// Output is written at byte (first_page + page)*n_heads + head, i.e. word
+// base ((first_page + page)*n_heads + head) * 1312 (5248 B / 4).
+
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer Input { uint input_data[]; };
+layout(binding = 1) writeonly buffer Page { uint page[]; };
+layout(push_constant) uniform Params {
+    uint boost;        // promoted channels; fixed at 16 by the page ABI
+    uint n_stage;      // stage rows per head
+    uint first_token;  // stage row holding page 0's first token
+    uint first_page;   // first page written in the page tensor
+    uint n_heads;
+} p;
+
+shared float scores[128];
+shared uint slots[128];
+shared uint scales[128];
+shared uint zeros[128];
+shared float minima[128];
+shared float maxima[128];
+
+uint half_rte(float x) {
+    uint bits = floatBitsToUint(x);
+    uint sign = (bits >> 16u) & 0x8000u;
+    uint exponent = (bits >> 23u) & 255u;
+    uint mantissa = bits & 0x7fffffu;
+    if (exponent == 255u) return sign | 0x7c00u | (mantissa != 0u ? 0x200u : 0u);
+    int e = int(exponent) - 112;
+    if (e >= 31) return sign | 0x7c00u;
+    uint shift = e <= 0 ? uint(14 - e) : 13u;
+    if (shift > 24u) return sign;
+    uint m = e <= 0 ? (mantissa | 0x800000u) : mantissa;
+    uint rounded = m >> shift;
+    uint remainder = m & ((1u << shift) - 1u);
+    uint halfway = 1u << (shift - 1u);
+    if (remainder > halfway || (remainder == halfway && (rounded & 1u) != 0u)) ++rounded;
+    return sign | (e <= 0 ? rounded : (uint(e) << 10u) + rounded);
+}
+
+uint stage_index(uint c, uint t) {
+    const uint row = p.first_token + gl_WorkGroupID.x * 128u + t;
+    return c + row * 128u + gl_WorkGroupID.y * p.n_stage * 128u;
+}
+
+float get_input(uint c, uint t) {
+    // the flat index is even only when c is even, because the row stride (128)
+    // and the head stride (n_stage*128) are both even
+    vec2 v = unpackHalf2x16(input_data[stage_index(c, t) / 2u]);
+    return (c & 1u) == 0u ? v.x : v.y;
+}
+
+void main() {
+    uint c = gl_LocalInvocationIndex;
+    uint wg = gl_WorkGroupID.x;
+    uint h  = gl_WorkGroupID.y;
+    uint base = ((p.first_page + wg) * p.n_heads + h) * 1312u;
+
+    precise float score = 0.0;
+    float lo = get_input(c, 0u);
+    float hi = lo;
+    for (uint t = 0u; t < 128u; ++t) {
+        float x = get_input(c, t);
+        lo = min(lo, x);
+        hi = max(hi, x);
+        score = score + abs(x) / 128.0;
+    }
+    scores[c] = lo == hi ? abs(lo) : score;
+    minima[c] = lo;
+    maxima[c] = hi;
+    barrier();
+    uint rank = 0u;
+    for (uint i = 0u; i < 128u; ++i) {
+        if (scores[i] > scores[c] || (scores[i] == scores[c] && i < c)) ++rank;
+    }
+    uint slot = rank < p.boost ? rank : p.boost;
+    slots[c] = slot;
+    precise float scale = lo == hi ? 0.0 : (hi - lo) / (slot < p.boost ? 15.0 : 3.0);
+    precise float zero = lo == hi ? lo : -lo / scale;
+    scales[c] = half_rte(scale);
+    zeros[c] = half_rte(zero);
+    barrier();
+    if ((c & 1u) == 0u) {
+        page[base + c / 2u] = scales[c] | (scales[c + 1u] << 16u);
+        page[base + 64u + c / 2u] = zeros[c] | (zeros[c + 1u] << 16u);
+    }
+    if ((c & 3u) == 0u) {
+        page[base + 128u + c / 4u] = slots[c] | (slots[c + 1u] << 8u) |
+            (slots[c + 2u] << 16u) | (slots[c + 3u] << 24u);
+    }
+    float s = unpackHalf2x16(scales[c]).x;
+    float z = unpackHalf2x16(zeros[c]).x;
+    for (uint w = 0u; w < 8u; ++w) {
+        uint dense = 0u;
+        uint sparse = 0u;
+        for (uint j = 0u; j < 16u; ++j) {
+            precise float value = s == 0.0 ? 0.0 : get_input(c, w * 16u + j) / s + z;
+            uint q = uint(roundEven(clamp(value, 0.0, slot < p.boost ? 15.0 : 3.0)));
+            dense |= (q & 3u) << (2u * j);
+            sparse |= (q >> 2u) << (2u * j);
+        }
+        page[base + 160u + c * 8u + w] = dense;
+        if (slot < p.boost) page[base + 1184u + slot * 8u + w] = sparse;
+    }
+}

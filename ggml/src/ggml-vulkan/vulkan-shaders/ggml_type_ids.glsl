@@ -30,5 +30,7 @@
 #define GGML_TYPE_NVFP4   40u
 #define GGML_TYPE_Q1_0    41u
 #define GGML_TYPE_Q2_0    42u
+#define GGML_TYPE_KITTY   44u   // page-major KV pages; FA-only, not a block format
+#define GGML_TYPE_KITTY_V 45u   // per-token 2-bit V: one affine group per 128 channels
 
 #endif // !defined(GGML_TYPE_IDS_COMP)

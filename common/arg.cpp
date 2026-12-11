@@ -289,6 +289,8 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_Q5_0,
     GGML_TYPE_Q5_1,
+    GGML_TYPE_KITTY,
+    GGML_TYPE_KITTY_V,
 };
 
 ggml_type common_parse_kv_cache_type(const std::string & s) {
@@ -904,6 +906,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
+    if (params.cache_type_k == GGML_TYPE_KITTY && params.ctx_shift) {
+        throw std::invalid_argument("Kitty cache does not support context shift");
+    }
+
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
 
@@ -1296,6 +1302,14 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
         if (ctx_arg.params.completion) {
             common_params_print_completion(ctx_arg);
             exit(0);
+        }
+        if (params.cache_type_k == GGML_TYPE_KITTY) {
+            if (params.ctx_shift) {
+                throw std::invalid_argument("Kitty cache does not support context shift");
+            }
+            if (params.n_cache_reuse != 0 || !params.path_prompt_cache.empty() || params.n_parallel != 1) {
+                throw std::invalid_argument("Kitty cache does not support cache reuse, state I/O, or multiple sequences");
+            }
         }
         params.lr.init();
     } catch (const std::invalid_argument & ex) {
@@ -2439,7 +2453,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             ggml_type_name(params.cache_type_k)
         ),
         [](common_params & params, const std::string & value) {
-            params.cache_type_k = kv_cache_type_from_str(value);
+            params.cache_type_k = value == "kitty" ? GGML_TYPE_KITTY : kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_K"));
     add_opt(common_arg(
@@ -2452,7 +2466,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             ggml_type_name(params.cache_type_v)
         ),
         [](common_params & params, const std::string & value) {
-            params.cache_type_v = kv_cache_type_from_str(value);
+            params.cache_type_v = value == "kitty" ? GGML_TYPE_KITTY_V : kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
     add_opt(common_arg(

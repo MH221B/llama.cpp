@@ -12716,6 +12716,129 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
     }
 }
 
+// ggml_compute_forward_kitty_pack
+//
+// Encodes complete 128-token groups of F16 staging rows into packed Kitty K
+// pages. This mirrors vulkan-shaders/kitty_pack.comp exactly; the two are
+// required to produce identical bytes for the same input.
+
+void ggml_compute_forward_kitty_pack(
+        const ggml_compute_params * params, ggml_tensor * dst) {
+
+    if (params->ith != 0) {
+        return;
+    }
+
+    const ggml_tensor * stage = dst->src[0];
+    const ggml_tensor * pages = dst->src[1];
+
+    GGML_ASSERT(stage->type == GGML_TYPE_F16);
+    GGML_ASSERT(pages->type == GGML_TYPE_KITTY);
+    GGML_ASSERT(stage->ne[0] == 128 && pages->ne[0] == 128);
+    GGML_ASSERT(stage->ne[2] == pages->ne[2]);
+    // Re-check the builder's invariants: op_params can be rewritten and the
+    // encoder addresses by fixed stride, so a mismatch here corrupts memory.
+    GGML_ASSERT(ggml_is_contiguous(stage));
+
+    int32_t first_token = 0, first_page = 0, n_pages = 0, boost = 0;
+    memcpy(&first_token, dst->op_params,                    sizeof(int32_t));
+    memcpy(&first_page,  (const char *) dst->op_params + 4,  sizeof(int32_t));
+    memcpy(&n_pages,     (const char *) dst->op_params + 8,  sizeof(int32_t));
+    memcpy(&boost,       (const char *) dst->op_params + 12, sizeof(int32_t));
+
+    // fixed by the page ABI: 16 sparse slots
+    GGML_ASSERT(boost == 16);
+
+    const int64_t n_stage = stage->ne[1];
+    const int64_t n_heads = pages->ne[2];
+
+    constexpr int64_t PAGE_BYTES = 5248;
+
+    const auto half_rte = [](float x) -> uint16_t {
+        return GGML_FP32_TO_FP16(x);
+    };
+
+    float score[128], lo_of[128], hi_of[128];
+    uint32_t slot[128];
+
+    for (int64_t p = 0; p < n_pages; ++p) {
+        for (int64_t h = 0; h < n_heads; ++h) {
+            uint8_t * page = (uint8_t *) pages->data +
+                (((first_page + p) * n_heads + h) * PAGE_BYTES);
+            memset(page, 0, PAGE_BYTES);
+
+            const ggml_fp16_t * head_src = (const ggml_fp16_t *) stage->data +
+                (int64_t) h * 128 * n_stage;
+
+            const int64_t row0 = first_token + p * 128;
+
+            for (int64_t c = 0; c < 128; ++c) {
+                const float x0 = GGML_FP16_TO_FP32(head_src[row0 * 128 + c]);
+                float lo = x0;
+                float hi = x0;
+                float acc = fabsf(x0) / 128.0f;
+                for (int64_t t = 1; t < 128; ++t) {
+                    const float x = GGML_FP16_TO_FP32(head_src[(row0 + t) * 128 + c]);
+                    lo = x < lo ? x : lo;
+                    hi = x > hi ? x : hi;
+                    acc += fabsf(x) / 128.0f;
+                }
+                lo_of[c] = lo;
+                hi_of[c] = hi;
+                score[c] = (lo == hi) ? fabsf(lo) : acc;
+            }
+
+            for (int64_t c = 0; c < 128; ++c) {
+                uint32_t rank = 0;
+                for (int64_t i = 0; i < 128; ++i) {
+                    if (score[i] > score[c] || (score[i] == score[c] && i < c)) {
+                        ++rank;
+                    }
+                }
+                slot[c] = rank < (uint32_t) boost ? rank : (uint32_t) boost;
+            }
+
+            uint16_t * scales = (uint16_t *) page;
+            uint16_t * zeros  = (uint16_t *) (page + 256);
+            uint8_t  * index  = page + 512;
+            uint32_t * dense  = (uint32_t *) (page + 640);
+            uint32_t * sparse = (uint32_t *) (page + 4736);
+
+            for (int64_t c = 0; c < 128; ++c) {
+                index[c] = (uint8_t) slot[c];
+
+                const float levels = slot[c] < (uint32_t) boost ? 15.0f : 3.0f;
+                const float scale  = (lo_of[c] == hi_of[c]) ? 0.0f : (hi_of[c] - lo_of[c]) / levels;
+                const float zero   = (lo_of[c] == hi_of[c]) ? lo_of[c] : -lo_of[c] / scale;
+
+                scales[c] = half_rte(scale);
+                zeros[c]  = half_rte(zero);
+
+                const float s = GGML_FP16_TO_FP32(scales[c]);
+                const float z = GGML_FP16_TO_FP32(zeros[c]);
+
+                for (int64_t w = 0; w < 8; ++w) {
+                    uint32_t d = 0;
+                    uint32_t sp = 0;
+                    for (int64_t j = 0; j < 16; ++j) {
+                        const int64_t t = w * 16 + j;
+                        const float x = GGML_FP16_TO_FP32(head_src[(row0 + t) * 128 + c]);
+                        float v = (s == 0.0f) ? 0.0f : x / s + z;
+                        v = v < 0.0f ? 0.0f : (v > levels ? levels : v);
+                        const uint32_t q = (uint32_t) nearbyintf(v);
+                        d  |= (q & 3u) << (2 * j);
+                        sp |= (q >> 2u) << (2 * j);
+                    }
+                    dense[c * 8 + w] = d;
+                    if (slot[c] < (uint32_t) boost) {
+                        sparse[slot[c] * 8 + w] = sp;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ggml_compute_forward_lightning_indexer
 
 void ggml_compute_forward_lightning_indexer(

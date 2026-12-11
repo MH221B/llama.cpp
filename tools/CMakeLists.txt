@@ -46,4 +46,16 @@ else()
         add_subdirectory(tuning)
     endif()
     add_subdirectory(results)
+    if (LLAMA_KITTY_DIR)
+        # Phase C measurement harness. Opt-in: absent unless -DLLAMA_KITTY_DIR is set.
+        add_subdirectory(kitty-check)
+        # Fused-attention dispatch test against the CPU oracle. Same opt-in.
+        add_subdirectory(kitty-fa-test)
+        # Storage-contract test: pages + sink + raw ring in one cache-shaped
+        # allocation, padded through ggml_kitty_pack. Same opt-in.
+        add_subdirectory(kitty-layout-test)
+        # Accessor test for the GQA-collapse / small-N FA shape: 48 query heads,
+        # 8 KV heads, one query token, KV padded far beyond the cached tokens.
+        add_subdirectory(kitty-gqa-test)
+    endif()
 endif()

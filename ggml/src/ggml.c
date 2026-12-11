@@ -638,6 +638,8 @@ FILE * ggml_fopen(const char * fname, const char * mode) {
 
 }
 
+static void dequantize_row_kitty_v(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+
 static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     [GGML_TYPE_I8] = {
         .type_name                = "i8",
@@ -698,6 +700,22 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .is_quantized             = true,
         .to_float                 = (ggml_to_float_t) dequantize_row_q2_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q2_0_ref,
+    },
+    [GGML_TYPE_KITTY] = {
+        .type_name                = "kitty",
+        .blck_size                = 128,
+        .type_size                = 41,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_KITTY_V] = {
+        .type_name                = "kitty_v",
+        .blck_size                = 128,
+        .type_size                = 36,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_kitty_v,
+        .from_float_ref           = NULL,
     },
     [GGML_TYPE_Q4_0] = {
         .type_name                = "q4_0",
@@ -1099,6 +1117,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "KITTY_PACK",
+    "KITTY_V_PACK",
 
     "UNARY",
 
@@ -1120,7 +1140,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1216,6 +1236,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "kitty_pack(stage, pages)",
+    "kitty_v_pack(stage, v)",
 
     "unary(x)",
 
@@ -1237,7 +1259,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6644,6 +6666,108 @@ struct ggml_tensor * ggml_gated_delta_net(
     return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
 }
 
+// ggml_kitty_v_pack: per-token 2-bit V.
+//
+// One affine group per token row of 128 channels: 8 u32 words of 2-bit codes
+// (channel c at word c/16, bits 2*(c%16)) followed by u32 `scale | zero << 16`.
+// This is the layout kitty::encode_values writes and FA_DEQUANT4_KITTY_V reads.
+
+void dequantize_row_kitty_v(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    GGML_ASSERT(k % 128 == 0);
+
+    const uint32_t * w = (const uint32_t *) x;
+
+    for (int64_t b = 0; b < k/128; ++b, w += 9) {
+        const uint32_t sz = w[8];
+        const float scale = GGML_FP16_TO_FP32((ggml_fp16_t) (sz & 0xFFFFu));
+        const float zero  = GGML_FP16_TO_FP32((ggml_fp16_t) (sz >> 16));
+
+        for (int64_t c = 0; c < 128; ++c) {
+            const uint32_t q = (w[c/16] >> (2*(c%16))) & 3u;
+            y[b*128 + c] = scale == 0.0f ? zero : ((float) q - zero)*scale;
+        }
+    }
+}
+
+struct ggml_tensor * ggml_kitty_v_pack(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * stage,
+        struct ggml_tensor  * v,
+        int32_t               first_pos,
+        int32_t               n_pos) {
+    GGML_ASSERT(stage->type == GGML_TYPE_F16);
+    GGML_ASSERT(v->type == GGML_TYPE_KITTY_V);
+    GGML_ASSERT(stage->ne[0] == 128);
+    GGML_ASSERT(stage->ne[2] == v->ne[0]/128);
+    // The encoder addresses rows by fixed stride, so a strided or permuted
+    // stage would encode the wrong elements rather than fail.
+    GGML_ASSERT(ggml_is_contiguous(stage));
+    GGML_ASSERT(n_pos >= 0);
+    GGML_ASSERT(first_pos >= 0);
+    // Stage rows are always [0, n_pos): the stage is this ubatch's projection
+    // output, not a cache-sized tensor. Only the destination is absolute.
+    GGML_ASSERT(n_pos <= stage->ne[1]);
+    GGML_ASSERT((int64_t) first_pos + n_pos <= v->ne[1]);
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, v);
+
+    result->op     = GGML_OP_KITTY_V_PACK;
+    result->src[0] = stage;
+    result->src[1] = v;
+
+    memcpy(result->op_params, &first_pos, sizeof(int32_t));
+    memcpy((char *) result->op_params + 4, &n_pos, sizeof(int32_t));
+
+    return result;
+}
+
+// ggml_kitty_set_regions / ggml_kitty_get_regions / ggml_kitty_copy_regions
+//
+// Stored at op_params[32..47], not [0..15]: ggml_view_tensor keeps its byte
+// offset at [0..7] and ggml_permute keeps its four axes at [0..15]. Attention
+// receives a *permuted* K, so the metadata has to survive that node and must
+// not overwrite what that node reads.
+
+#define GGML_KITTY_REGION_MAGIC 0x4B545952u   // 'KTYR'
+#define GGML_KITTY_REGION_OFF 32
+
+void ggml_kitty_set_regions(struct ggml_tensor * k, uint32_t sink_off, uint32_t raw_off, uint32_t raw_len) {
+    GGML_ASSERT(k != NULL);
+    GGML_ASSERT(k->type == GGML_TYPE_KITTY);
+
+    char * p = (char *) k->op_params + GGML_KITTY_REGION_OFF;
+    const uint32_t magic = GGML_KITTY_REGION_MAGIC;
+    memcpy(p +  0, &magic,    sizeof(uint32_t));
+    memcpy(p +  4, &sink_off, sizeof(uint32_t));
+    memcpy(p +  8, &raw_off,  sizeof(uint32_t));
+    memcpy(p + 12, &raw_len,  sizeof(uint32_t));
+}
+
+bool ggml_kitty_get_regions(const struct ggml_tensor * k, uint32_t * sink_off, uint32_t * raw_off, uint32_t * raw_len) {
+    if (k == NULL || k->type != GGML_TYPE_KITTY) {
+        return false;
+    }
+
+    const char * p = (const char *) k->op_params + GGML_KITTY_REGION_OFF;
+
+    uint32_t magic = 0;
+    memcpy(&magic, p + 0, sizeof(uint32_t));
+    if (magic != GGML_KITTY_REGION_MAGIC) {
+        return false;
+    }
+
+    memcpy(sink_off, p +  4, sizeof(uint32_t));
+    memcpy(raw_off,  p +  8, sizeof(uint32_t));
+    memcpy(raw_len,  p + 12, sizeof(uint32_t));
+    return true;
+}
+
+void ggml_kitty_copy_regions(struct ggml_tensor * dst, const struct ggml_tensor * src) {
+    uint32_t so = 0, ro = 0, rl = 0;
+    GGML_ASSERT(ggml_kitty_get_regions(src, &so, &ro, &rl) && "source is missing Kitty region offsets");
+    ggml_kitty_set_regions(dst, so, ro, rl);
+}
+
 // ggml_lightning_indexer
 
 struct ggml_tensor * ggml_lightning_indexer(
@@ -6676,6 +6800,52 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[1] = k;
     result->src[2] = weights;
     result->src[3] = mask;
+
+    return result;
+}
+
+// ggml_kitty_pack
+
+struct ggml_tensor * ggml_kitty_pack(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * stage,
+        struct ggml_tensor  * pages,
+        int32_t               first_token,
+        int32_t               first_page,
+        int32_t               n_pages,
+        int32_t               boost) {
+
+    GGML_ASSERT(stage->type == GGML_TYPE_F16);
+    GGML_ASSERT(pages->type == GGML_TYPE_KITTY);
+    GGML_ASSERT(stage->ne[0] == 128);
+    GGML_ASSERT(pages->ne[0] == 128);
+    GGML_ASSERT(stage->ne[2] == pages->ne[2]);
+    // The page ABI reserves exactly 16 sparse slots (sparse[512] = 16 x 32 B)
+    // and the attention accessor only consults slots < 16. Any other value
+    // either writes past the page or silently drops the promoted channels.
+    GGML_ASSERT(boost == 16);
+    // The encoder addresses rows by fixed stride, so a strided or permuted
+    // stage would encode the wrong elements rather than fail.
+    GGML_ASSERT(ggml_is_contiguous(stage));
+    // GGML_TYPE_KITTY is sized at 41 bytes per token, so pages->ne[1] counts
+    // TOKENS. One page covers 128 tokens, which is exactly 5248 bytes.
+    GGML_ASSERT(pages->ne[1] % 128 == 0);
+    GGML_ASSERT(n_pages >= 0);
+    GGML_ASSERT(first_page >= 0);
+    // cast before the add: first_page + n_pages is signed 32-bit
+    GGML_ASSERT(((int64_t) first_page + n_pages) * 128 <= pages->ne[1]);
+    GGML_ASSERT(n_pages == 0 || (first_token >= 0 && first_token + (int64_t) n_pages * 128 <= stage->ne[1]));
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, pages);
+
+    result->op     = GGML_OP_KITTY_PACK;
+    result->src[0] = stage;
+    result->src[1] = pages;
+
+    memcpy(result->op_params, &first_token, sizeof(int32_t));
+    memcpy((char *) result->op_params + 4, &first_page, sizeof(int32_t));
+    memcpy((char *) result->op_params + 8, &n_pages,    sizeof(int32_t));
+    memcpy((char *) result->op_params + 12, &boost,     sizeof(int32_t));
 
     return result;
 }

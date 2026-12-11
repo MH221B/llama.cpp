@@ -1,0 +1,47 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer Page { uint page[]; };
+layout(binding = 1) writeonly buffer Output { uint output_data[]; };
+layout(push_constant) uniform Params { uint boost; uint page_base; } p;
+
+uint half_rte(float x) {
+    uint bits = floatBitsToUint(x);
+    uint sign = (bits >> 16u) & 0x8000u;
+    uint exponent = (bits >> 23u) & 255u;
+    uint mantissa = bits & 0x7fffffu;
+    if (exponent == 255u) return sign | 0x7c00u | (mantissa != 0u ? 0x200u : 0u);
+    int e = int(exponent) - 112;
+    if (e >= 31) return sign | 0x7c00u;
+    uint shift = e <= 0 ? uint(14 - e) : 13u;
+    if (shift > 24u) return sign;
+    uint m = e <= 0 ? (mantissa | 0x800000u) : mantissa;
+    uint rounded = m >> shift;
+    uint remainder = m & ((1u << shift) - 1u);
+    uint halfway = 1u << (shift - 1u);
+    if (remainder > halfway || (remainder == halfway && (rounded & 1u) != 0u)) ++rounded;
+    return sign | (e <= 0 ? rounded : (uint(e) << 10u) + rounded);
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint c0 = gl_LocalInvocationIndex * 2u;
+    uint page_offset = (p.page_base + gl_WorkGroupID.y) * 1312u;
+    vec2 result;
+    for (uint j = 0u; j < 2u; ++j) {
+        uint c = c0 + j;
+        vec2 scales = unpackHalf2x16(page[page_offset + c / 2u]);
+        vec2 zeros = unpackHalf2x16(page[page_offset + 64u + c / 2u]);
+        float s = j == 0u ? scales.x : scales.y;
+        float z = j == 0u ? zeros.x : zeros.y;
+        uint slot = (page[page_offset + 128u + c / 4u] >> (8u * (c & 3u))) & 255u;
+        uint dense = page[page_offset + 160u + c * 8u + t / 16u];
+        uint sparse = slot < p.boost ? page[page_offset + 1184u + slot * 8u + t / 16u] : 0u;
+        uint shift = 2u * (t & 15u);
+        uint q = ((dense >> shift) & 3u) | (((sparse >> shift) & 3u) << 2u);
+        precise float value = s == 0.0 ? z : (float(q) - z) * s;
+        result[j] = value;
+    }
+    output_data[(gl_WorkGroupID.y * 128u + t) * 64u + c0 / 2u] =
+        half_rte(result.x) | (half_rte(result.y) << 16u);
+}
