@@ -60,6 +60,8 @@
  *     -0.999755859375, 0.333251953125, 0.999755859375 leaves a non-zero error.
  *     So this channel is promoted (slot 0) at L = 15 while channel 0 stays at
  *     score 0.
+ *     Under Magnitude the order flips: |5| > (1+0+1)/3, so channel 0 wins.
+ *     test_boost_modes_pick_different_channel pins both rules on this vector.
  *     s = 2/15 = 0.13333334 -> FP16 0.13330078125 = 0x3044
  *     z = 1/s            -> FP32 7.49999952 -> FP16 7.5 = 0x4780
  *     q(-1) = -7.50183 + 7.5 = -0.00183 -> 0

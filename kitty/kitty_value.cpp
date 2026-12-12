@@ -92,19 +92,4 @@ Status decode_values(uint32_t head_dim, uint32_t tokens, const uint32_t* words,
     }
 }
 
-Status regions_after_commit(uint64_t tokens, const Params& p, Regions* out) {
-    if (!out || !p.group_tokens) return ERR_INVALID_ARG;
-    Regions r{};
-    r.end = tokens;
-    r.sink_end = std::min<uint64_t>(tokens, p.sink_tokens);
-    const uint64_t after_sink = tokens - r.sink_end;
-    r.k_pages_end = r.sink_end + (after_sink / p.group_tokens) * p.group_tokens;
-    const uint64_t local = std::min<uint64_t>(after_sink, p.window_tokens);
-    r.v_local_begin = tokens - local;
-    const uint64_t evicted = after_sink - local;
-    r.v_pages_end = r.sink_end + (evicted / p.group_tokens) * p.group_tokens;
-    *out = r;
-    return OK;
-}
-
 } // namespace kitty

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "llama-kv-cache.h"
+#include "llama-io.h"
+
+#include "../ggml/src/ggml-kitty/kitty_layout.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -17,7 +20,7 @@
 //
 // Storage (all in one backend buffer, because flash attention addresses the
 // sink and the raw ring as byte offsets from K):
-//   pages  [128, H, n_pages]  GGML_TYPE_KITTY, page (p, h) at (p*H + h)*5248 B
+//   pages  [128*128, n_pages, H]  GGML_TYPE_KITTY, one block per page, page (p, h) at (p*H + h)*5248 B
 //   sink   [128*H, 32]        F16, element (pos, h, c) = pos*128H + h*128 + c
 //   raw    [128*H, 256]       F16, element (slot, h, c) = slot*128H + h*128 + c
 //
@@ -78,35 +81,51 @@ public:
         return get_v_storage(il);
     }
 
+    // The last pack of this build has every earlier pack as a source ancestor, so
+    // attention reads K through the whole chain of page writes. A pack keeps the
+    // page-major shape, so reshape it to the persistent K storage. Any other build
+    // gets the plain cache tensor.
+    ggml_tensor * get_k_storage_attn(ggml_context * ctx, int32_t il) const override {
+        ggml_tensor * k = get_k_storage(il);
+        if ((size_t) il >= k_pack_node.size() || k_pack_node[il] == nullptr) {
+            return k;
+        }
+        return ggml_view_3d(ctx, k_pack_node[il], k->ne[0], k->ne[1], k->ne[2],
+                k->nb[1], k->nb[2], 0);
+    }
+
     bool get_can_shift() const override { return false; }
 
     // The write records below refer to tensors of the graph that is about to be
     // discarded; drop them before the next graph is built.
     void kitty_prepare_graph() const override {
-        k_write_node.assign(k_write_node.size(), nullptr);
+        for (auto & writes : k_write_nodes) {
+            writes.clear();
+        }
+        k_pack_node.assign(k_pack_node.size(), nullptr);
         v_write_node.assign(v_write_node.size(), nullptr);
     }
 
     // See llama_kv_cache::kitty_mask_dep.
     ggml_tensor * kitty_mask_dep(ggml_context * ctx, int32_t il, ggml_tensor * mask) const override {
-        ggml_tensor * w = (size_t) il < k_write_node.size() ? k_write_node[il] : nullptr;
-
-        if (w == nullptr) {
+        if ((size_t) il >= k_write_nodes.size()) {
             return mask;
         }
 
-        // One element of what was just written, minus itself: an exact zero that
-        // makes the mask (and through it the attention node) depend on the K
-        // write. The mask is an f16 tensor, so the zero is f16 as well and the
-        // addition is exact for every finite and infinite mask value.
+        // One element of each write minus itself: an exact zero that makes the
+        // mask depend on that write. Every write targets its own destination view,
+        // so each needs its own edge. The mask is f16, so the add is exact.
         //
-        // V needs no equivalent: the attention takes its V operand from the pack
-        // node of this build, so the edge already exists.
-        ggml_tensor * one  = ggml_view_1d(ctx, w, 1, 0);
-        ggml_tensor * zero = ggml_sub(ctx, one, one);
-        ggml_tensor * dep  = ggml_repeat(ctx, zero, mask);
+        // The packed pages need no entry: attention takes K from the pack chain.
+        for (ggml_tensor * w : k_write_nodes[il]) {
+            ggml_tensor * one  = ggml_view_1d(ctx, w, 1, 0);
+            ggml_tensor * zero = ggml_sub(ctx, one, one);
+            ggml_tensor * dep  = ggml_repeat(ctx, zero, mask);
 
-        return ggml_add(ctx, mask, dep);
+            mask = ggml_add(ctx, mask, dep);
+        }
+
+        return mask;
     }
 
     // A fresh sequence restarts at position 0, so every group has to be packed
@@ -121,15 +140,13 @@ public:
         llama_kv_cache::clear(data);
     }
 
-    // A packed page is immutable. Speculative decoding evaluates candidate
-    // tokens and then removes the rejected suffix, so any group packed while
-    // those positions existed would keep the rejected values forever. Rewind the
-    // packed-group counter to the last group that ends at or before the removal
-    // point; that group is packed again when its positions are refilled.
+    // A packed page is immutable, but speculative decoding can remove a suffix of
+    // positions that were already packed. Rewind the packed-group counter to the
+    // last group ending at or before the removal point; it is packed again when
+    // its positions are refilled.
     //
-    // The carry buffer stays usable: the accepted prefix of a group was written
-    // by an earlier ubatch and is still correct there, and the next pack reads
-    // only that prefix from it. The stale tail is overwritten by the stage.
+    // The carry buffer stays usable: its accepted prefix is still correct, and the
+    // next pack reads only that prefix. The stale tail is overwritten by the stage.
     bool seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override {
         const bool res = llama_kv_cache::seq_rm(seq_id, p0, p1);
         if (!res) {
@@ -199,26 +216,18 @@ private:
     mutable uint32_t pack_prev_carry = 0;
     mutable uint32_t pack_cur_carry  = 1;
 
-    // Per layer, the last node that wrote the K storage during the graph build
-    // in progress. kitty_mask_dep turns that node into an ordering edge. The
-    // record lives only for one build: kitty_prepare_graph clears it, because
-    // the ggml context behind the graph is recycled and an old pointer would
-    // silently alias whatever tensor now occupies that memory.
-    mutable std::vector<ggml_tensor *> k_write_node;
-    mutable std::vector<ggml_tensor *> v_write_node;
+    // Per layer, every node that wrote K storage in the build in progress.
+    // kitty_mask_dep turns each into an ordering edge. Records live for one build:
+    // kitty_prepare_graph clears them, since the ggml context is recycled and an
+    // old pointer would alias whatever tensor now occupies that memory.
+    mutable std::vector<std::vector<ggml_tensor *>> k_write_nodes;
 
-    // raw_len(KV): the raw window always keeps the last one or two 128-token
-    // groups unpacked. This is the boundary the accessor tests as
-    // `pos + raw_len >= KV`, so it must match it exactly.
-    static uint32_t raw_len_for(uint32_t kv) {
-        if (kv <= 32) {
-            return 0;
-        }
-        if (kv < 288) {
-            return kv - 32;
-        }
-        return 128 + ((kv - 32) % 128);
-    }
+    // Per layer, the last page pack of the graph build in progress, or nullptr.
+    // Packs are chained through their pages operand, so this node has every
+    // earlier pack of the same build as a source ancestor.
+    mutable std::vector<ggml_tensor *> k_pack_node;
+
+    mutable std::vector<ggml_tensor *> v_write_node;
 };
 
 inline void llama_kv_cache_kitty::cpy_v_expand(
@@ -375,9 +384,18 @@ inline void llama_kv_cache_kitty::cpy_k_expand(
     // a single stride, which is the shape the Vulkan copy path handles.
     ggml_tensor * by_pos_2d = ggml_view_2d(ctx, by_pos, 128*n_heads, n_tokens, nb_pos, 0);
 
-    // Last write into the K storage of this layer, used to order the attention
-    // after it (see kitty_mask_dep).
-    ggml_tensor * last_write = nullptr;
+    // Every K write of this layer, in build order. Each targets its own view, so
+    // each needs its own ordering edge; see kitty_mask_dep.
+    if ((size_t) il >= k_write_nodes.size()) {
+        k_write_nodes.resize((size_t) il + 1);
+    }
+    auto & writes = k_write_nodes[il];
+    writes.clear();
+
+    const auto record_write = [&](ggml_tensor * write) {
+        writes.push_back(write);
+        ggml_build_forward_expand(gf, write);
+    };
 
     if (p0 < 32u) {
         // Only the part of the sink this ubatch actually carries: a chunked
@@ -390,12 +408,11 @@ inline void llama_kv_cache_kitty::cpy_k_expand(
         ggml_tensor * dst = ggml_view_2d(ctx, k_sink, 128*n_heads, n_sink,
                 k_sink->nb[1], (size_t) p0*k_sink->nb[1]);
 
-        last_write = ggml_cpy(ctx, src, dst);
-        ggml_build_forward_expand(gf, last_write);
+        record_write(ggml_cpy(ctx, src, dst));
     }
 
     // ---- raw ring (the window flash attention still reads as F16) -------
-    const uint32_t raw_len = raw_len_for(p1);
+    const uint32_t raw_len = kitty_raw_len(p1);
     const uint32_t raw_begin = p1 - raw_len;
 
     uint32_t a = std::max(raw_begin, p0);
@@ -409,18 +426,10 @@ inline void llama_kv_cache_kitty::cpy_k_expand(
         ggml_tensor * dst = ggml_view_2d(ctx, k_raw, 128*n_heads, len,
                 k_raw->nb[1], (size_t) slot*k_raw->nb[1]);
 
-        last_write = ggml_cpy(ctx, src, dst);
-        ggml_build_forward_expand(gf, last_write);
+        record_write(ggml_cpy(ctx, src, dst));
 
         a = b;
     }
-    // Remember the last region write of this layer: the attention mask is made
-    // to depend on it so the backend cannot run the attention before the K it
-    // reads has landed.
-    if ((size_t) il >= k_write_node.size()) {
-        k_write_node.resize((size_t) il + 1, nullptr);
-    }
-    k_write_node[il] = last_write;
 
     // ---- commit the completed groups ------------------------------------
     ggml_tensor * carry_prev = get_k_carry(il, (int) pack_prev_carry);
@@ -428,14 +437,21 @@ inline void llama_kv_cache_kitty::cpy_k_expand(
 
     GGML_ASSERT(carry_prev != nullptr && carry_cur != nullptr);
 
+    // Each pack takes the previous pack as its pages operand, so the last one is
+    // an ancestor of all. Attention reads K from it (get_k_storage_attn), which
+    // orders it after every page write without an extra op.
+    ggml_tensor * packed_pages = get_k_pages(il);
+    bool did_pack = false;
+
     for (uint32_t g = pack_g0; g < pack_g1; ++g) {
         const uint32_t start = 32u + g*128u;
 
         if (start >= p0) {
             // The whole group is in this ubatch's stage (prefill).
-            ggml_tensor * packed = ggml_kitty_pack(ctx, stage, get_k_pages(il),
-                    (int32_t) (start - p0), (int32_t) g, 1, 16);
-            ggml_build_forward_expand(gf, packed);
+            packed_pages = ggml_kitty_pack(ctx, stage, packed_pages,
+                    (int32_t) (start - p0), (int32_t) g, 1);
+            ggml_build_forward_expand(gf, packed_pages);
+            did_pack = true;
             continue;
         }
 
@@ -458,9 +474,15 @@ inline void llama_kv_cache_kitty::cpy_k_expand(
                 nb_head2, nb_pos, 0);
         ggml_tensor * ghm = ggml_cont(ctx, ggml_permute(ctx, gv3, 0, 2, 1, 3));
 
-        ggml_tensor * packed = ggml_kitty_pack(ctx, ghm, get_k_pages(il), 0, (int32_t) g, 1, 16);
-        ggml_build_forward_expand(gf, packed);
+        packed_pages = ggml_kitty_pack(ctx, ghm, packed_pages, 0, (int32_t) g, 1);
+        ggml_build_forward_expand(gf, packed_pages);
+        did_pack = true;
     }
+
+    if ((size_t) il >= k_pack_node.size()) {
+        k_pack_node.resize((size_t) il + 1, nullptr);
+    }
+    k_pack_node[il] = did_pack ? packed_pages : nullptr;
 
     // ---- snapshot the group still being filled --------------------------
     //

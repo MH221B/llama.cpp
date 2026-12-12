@@ -14,6 +14,11 @@ Acceptance (Phase B):
 A mismatch is *not* repaired here: this program only reports, and names the
 first differing element so the divergence can be diagnosed as a spec ambiguity,
 a Python bug or a C++ defect.
+
+Boost selection scope: ref_kitty.py ranks by reconstruction error only, so
+dump_cpp.cpp pins the subject to ReconstructionError.  The production default
+(Magnitude) is not compared here; kitty_tests' magnitude golden covers the
+ranking rule and the CPU/GPU byte-equality pack test covers the encoder.
 """
 
 from __future__ import annotations

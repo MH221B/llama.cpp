@@ -477,6 +477,18 @@ struct llama_model_mellum : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+enum class loopcd_mode {
+    hidden,
+    logits,
+};
+
+struct loopcd_config {
+    bool          on     = false;
+    float         omega  = 0.0f;
+    loopcd_mode   mode   = loopcd_mode::hidden;
+    int           ref    = 0;
+};
+
 struct llama_model_nanbeige : public llama_model_base {
     llama_model_nanbeige(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -486,9 +498,12 @@ struct llama_model_nanbeige : public llama_model_base {
     int  n_loops = 1;
     int  n_layer_phys = 0;
     bool skip_loop_final_norm = false;
+    loopcd_config loopcd;
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
+
+        loopcd_config loopcd;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

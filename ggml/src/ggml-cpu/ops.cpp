@@ -2,6 +2,7 @@
 
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
+#include "ggml-kitty/kitty_layout.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
@@ -12734,25 +12735,19 @@ void ggml_compute_forward_kitty_pack(
 
     GGML_ASSERT(stage->type == GGML_TYPE_F16);
     GGML_ASSERT(pages->type == GGML_TYPE_KITTY);
-    GGML_ASSERT(stage->ne[0] == 128 && pages->ne[0] == 128);
+    GGML_ASSERT(stage->ne[0] == KITTY_CHANNELS && pages->ne[0] == KITTY_GROUP_TOKENS*KITTY_CHANNELS);
     GGML_ASSERT(stage->ne[2] == pages->ne[2]);
     // Re-check the builder's invariants: op_params can be rewritten and the
     // encoder addresses by fixed stride, so a mismatch here corrupts memory.
     GGML_ASSERT(ggml_is_contiguous(stage));
 
-    int32_t first_token = 0, first_page = 0, n_pages = 0, boost = 0;
-    memcpy(&first_token, dst->op_params,                    sizeof(int32_t));
-    memcpy(&first_page,  (const char *) dst->op_params + 4,  sizeof(int32_t));
-    memcpy(&n_pages,     (const char *) dst->op_params + 8,  sizeof(int32_t));
-    memcpy(&boost,       (const char *) dst->op_params + 12, sizeof(int32_t));
-
-    // fixed by the page ABI: 16 sparse slots
-    GGML_ASSERT(boost == 16);
+    int32_t first_token = 0, first_page = 0, n_pages = 0;
+    memcpy(&first_token, dst->op_params,                   sizeof(int32_t));
+    memcpy(&first_page,  (const char *) dst->op_params + 4, sizeof(int32_t));
+    memcpy(&n_pages,     (const char *) dst->op_params + 8, sizeof(int32_t));
 
     const int64_t n_stage = stage->ne[1];
     const int64_t n_heads = pages->ne[2];
-
-    constexpr int64_t PAGE_BYTES = 5248;
 
     const auto half_rte = [](float x) -> uint16_t {
         return GGML_FP32_TO_FP16(x);
@@ -12764,8 +12759,8 @@ void ggml_compute_forward_kitty_pack(
     for (int64_t p = 0; p < n_pages; ++p) {
         for (int64_t h = 0; h < n_heads; ++h) {
             uint8_t * page = (uint8_t *) pages->data +
-                (((first_page + p) * n_heads + h) * PAGE_BYTES);
-            memset(page, 0, PAGE_BYTES);
+                (((first_page + p) * n_heads + h) * KITTY_PAGE_BYTES);
+            memset(page, 0, KITTY_PAGE_BYTES);
 
             const ggml_fp16_t * head_src = (const ggml_fp16_t *) stage->data +
                 (int64_t) h * 128 * n_stage;
@@ -12795,19 +12790,19 @@ void ggml_compute_forward_kitty_pack(
                         ++rank;
                     }
                 }
-                slot[c] = rank < (uint32_t) boost ? rank : (uint32_t) boost;
+                slot[c] = rank < (uint32_t) KITTY_BOOST ? rank : (uint32_t) KITTY_BOOST;
             }
 
             uint16_t * scales = (uint16_t *) page;
-            uint16_t * zeros  = (uint16_t *) (page + 256);
-            uint8_t  * index  = page + 512;
-            uint32_t * dense  = (uint32_t *) (page + 640);
-            uint32_t * sparse = (uint32_t *) (page + 4736);
+            uint16_t * zeros  = (uint16_t *) (page + 4 * KITTY_W_ZERO);
+            uint8_t  * index  = page + 4 * KITTY_W_SLOT;
+            uint32_t * dense  = (uint32_t *) (page + 4 * KITTY_W_DENSE);
+            uint32_t * sparse = (uint32_t *) (page + 4 * KITTY_W_SPARSE);
 
             for (int64_t c = 0; c < 128; ++c) {
                 index[c] = (uint8_t) slot[c];
 
-                const float levels = slot[c] < (uint32_t) boost ? 15.0f : 3.0f;
+                const float levels = slot[c] < (uint32_t) KITTY_BOOST ? 15.0f : 3.0f;
                 const float scale  = (lo_of[c] == hi_of[c]) ? 0.0f : (hi_of[c] - lo_of[c]) / levels;
                 const float zero   = (lo_of[c] == hi_of[c]) ? lo_of[c] : -lo_of[c] / scale;
 
@@ -12830,7 +12825,7 @@ void ggml_compute_forward_kitty_pack(
                         sp |= (q >> 2u) << (2 * j);
                     }
                     dense[c * 8 + w] = d;
-                    if (slot[c] < (uint32_t) boost) {
+                    if (slot[c] < (uint32_t) KITTY_BOOST) {
                         sparse[slot[c] * 8 + w] = sp;
                     }
                 }

@@ -170,6 +170,11 @@ public:
     ggml_tensor * get_k_storage(int32_t il) const;
     ggml_tensor * get_v_storage(int32_t il) const;
 
+    // The tensor the attention should read K from in the graph being built.
+    // Stock caches return the cache tensor; Kitty K returns the pack node of the
+    // current ubatch, which carries every earlier pack as a source ancestor.
+    virtual ggml_tensor * get_k_storage_attn(ggml_context * ctx, int32_t il) const;
+
     // The tensor the attention should read V from in the graph being built.
     // Stock caches return the cache tensor; Kitty V returns the pack node of the
     // current ubatch so the attention has a real data edge to the write that

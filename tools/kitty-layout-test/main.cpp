@@ -1,37 +1,26 @@
 // Kitty K storage-contract test.
 //
-// Independent of tools/kitty-fa-test: this tool validates the exact allocation
-// a real cache will hand to flash attention, in the order the cache creates it:
+// Independent of tools/kitty-fa-test: this tool builds the exact allocation a
+// real cache hands to flash attention, in creation order:
 //
-//   [ k_pages  GGML_TYPE_KITTY [128, H, page_slots] ][ k = view of k_pages ]
+//   [ k_pages  GGML_TYPE_KITTY [128*128, n_pages, H] ][ k = view of k_pages ]
 //   [ k_sink   F16 [128*H, 32] ][ k_raw F16 [128*H, 256] ]
 //
-// K is written the way the cache writes it: sink rows, raw-ring rows, and
-// completed 128-token groups packed by ggml_kitty_pack from a contiguous
-// [128, n_tokens, H] F16 stage built with ggml_cont(ggml_permute(k_cur,...)).
-// Flash attention then runs through ggml and is compared with the independent
-// CPU oracle (kitty::ref_attention_full) over the same stored bytes.
+// It writes K the way the cache does (sink rows, ring rows, packed groups) and
+// compares Vulkan FA against the CPU oracle kitty::ref_attention_full.
 //
-// The region offsets are taken from the *allocated pointers*, never derived
-// from ggml_nbytes(k): the KV view is shorter than the page extent, so a
-// derived offset lands inside the packed pages.
-//
-// Contract deviations found by this tool are printed as FINDING lines. They are
-// measured, not worked around: the only shape the tool adds is a FA-shaped view
-// (k_fa) painted over the identical byte range, because the literal view's
-// dimensions cannot be handed to ggml_flash_attn_ext at all.
+// Region offsets come from the allocated pointers, never from ggml_nbytes(k):
+// the KV view is shorter than the page extent, so a derived offset lands inside
+// the packed pages. Shape mismatches are printed as FINDING lines, not hidden.
 //
 // Mutations (argv[1]) prove the test is sensitive to the addressing it names:
 //   none | sink_off | raw_off | raw_slot | raw_slot_all
 //     sink_off : sink_off - 512 bytes passed to the accessor
 //     raw_off  : raw_off  - 512 bytes passed to the accessor
 //     raw_slot : one raw position (raw_begin) written at slot+1
-//     raw_slot_all : every raw position written at slot+1 (same class, whole
-//                    ring; supplementary, because one key in ~300 moves the
-//                    softmax output by less than the 2e-2 threshold)
-// Mutations change only the bytes uploaded to the accessor; the oracle always
-// reads the correct layout. The negative direction keeps every read inside the
-// allocation, so a failure measures address decoding and not a device fault.
+//     raw_slot_all : every raw position written at slot+1
+// Mutations change only the bytes uploaded; the oracle always reads the correct
+// layout, so a failure measures address decoding, not a device fault.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -53,7 +42,6 @@ static constexpr uint32_t SINK  = 32;
 static constexpr uint32_t RING  = 256;
 static constexpr uint32_t G     = 128;
 static constexpr uint32_t NQ    = 4;
-static constexpr uint32_t BOOST = 16;
 
 static constexpr size_t PAGE_BYTES = 5248;
 static constexpr size_t SINK_BYTES = size_t(SINK) * 128 * 2;   // one head
@@ -83,7 +71,7 @@ static float v_value(uint32_t t, uint32_t h, uint32_t c) {
 
 struct Case {
     uint32_t kv         = 0;   // positions handed to attention
-    uint32_t page_slots = 0;   // ne[2] of k_pages: packed token slots (multiple of 128)
+    uint32_t page_slots = 0;   // packed token slots; k_pages ne[1] = page_slots / 128
     uint32_t n_groups   = 0;   // complete groups that are packed
     uint32_t raw_begin  = 0;
     uint32_t raw_len    = 0;
@@ -120,13 +108,15 @@ struct Layout {
 // The storage exactly as specified: one context, created in this order.
 static Layout make_storage(ggml_context * ctx, const Case & c) {
     Layout L;
-    L.k_pages = ggml_new_tensor_3d(ctx, GGML_TYPE_KITTY, 128, H, c.page_slots);
+    L.k_pages = ggml_new_tensor_3d(ctx, GGML_TYPE_KITTY, KITTY_GROUP_TOKENS*KITTY_CHANNELS, c.page_slots/G, H);
     L.k       = ggml_view_3d(ctx, L.k_pages, 128*H, c.kv, 1,
-                             size_t(41)*H, size_t(41)*H*c.kv, 0);
+                             size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS)*H,
+                             size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS)*H*c.kv, 0);
     // Same bytes, stride and extent (41*H*n_kv), but the dimensions the FA
     // builder requires before its permute(0,2,1,3): [D, H, n_kv].
     L.k_fa    = ggml_view_3d(ctx, L.k_pages, 128, H, c.kv,
-                             41, size_t(41)*H, 0);
+                             KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS,
+                             size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS)*H, 0);
     L.k_sink  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128*H, SINK);
     L.k_raw   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128*H, RING);
     return L;
@@ -139,8 +129,7 @@ static void add_pack(ggml_context * ctx, Layout & L, const Case & c) {
     const uint32_t n_pack = c.n_groups * G;
     L.k_cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 128, H, n_pack);
     L.stage = ggml_cont(ctx, ggml_permute(ctx, L.k_cur, 0, 2, 1, 3));
-    ggml_tensor * pages = ggml_reshape_3d(ctx, L.k_pages, 128, c.page_slots, H);
-    L.pack  = ggml_kitty_pack(ctx, L.stage, pages, 0, 0, c.n_groups, BOOST);
+    L.pack  = ggml_kitty_pack(ctx, L.stage, L.k_pages, 0, 0, c.n_groups);
 }
 
 static void add_attention(ggml_context * ctx, Layout & L, const Case & c) {
@@ -212,17 +201,16 @@ static void report_shape_findings(ggml_context * ctx, const Layout & L, const Ca
                 (long long) kt_lit->ne[1], (long long) L.v->ne[1]);
     CHECK(!can_mul, "literal view unexpectedly usable as FA input");
 
-    std::printf("  pack guards: k_pages ne[1]=%lld ne[2]=%lld | pack needs ne[1]%%128==0 and ne[2]==H(%u)\n",
-                (long long) L.k_pages->ne[1], (long long) L.k_pages->ne[2], H);
+    std::printf("  pack guards: k_pages ne[0]=%lld ne[1]=%lld ne[2]=%lld | pack needs ne[0]=%u and ne[2]==H(%u)\n",
+                (long long) L.k_pages->ne[0], (long long) L.k_pages->ne[1], (long long) L.k_pages->ne[2],
+                KITTY_GROUP_TOKENS*KITTY_CHANNELS, H);
     std::printf("  page stride of literal k nb[2]=%zu; one page is %zu bytes\n",
                 L.k->nb[2], size_t(H) * PAGE_BYTES);
 }
 
 // ---------------------------------------------------------------------------
-// CPU pass: the contract's allocation, host pointers, and the CPU FA verdict.
+// CPU pass: the contract's allocation and the CPU's refusal of Kitty FA.
 // ---------------------------------------------------------------------------
-static bool cpu_fa_supported = false;
-
 static void run_cpu_pass(ggml_backend_t cpu, uint32_t kv) {
     const Case c = make_case(kv);
 
@@ -243,32 +231,13 @@ static void run_cpu_pass(ggml_backend_t cpu, uint32_t kv) {
     check_regions(L, c, &sink_off, &raw_off);
     report_shape_findings(ctx, L, c);
 
-    cpu_fa_supported = ggml_backend_supports_op(cpu, L.out);
+    // The CPU has no Kitty K accessor, so it must refuse this op. A backend that
+    // accepts it fails later, during compute, with a wrong or missing decode.
+    const bool cpu_fa_supported = ggml_backend_supports_op(cpu, L.out);
     std::printf("[cpu] ggml_backend_supports_op(FLASH_ATTN_EXT with KITTY K)=%d\n",
                 int(cpu_fa_supported));
-
-    // Literal host writes with the contract's element formulas.
-    uint16_t * sink_buf = reinterpret_cast<uint16_t *>(L.k_sink->data);
-    uint16_t * raw_buf  = reinterpret_cast<uint16_t *>(L.k_raw->data);
-    for (uint32_t pos = 0; pos < SINK; ++pos)
-        for (uint32_t h = 0; h < H; ++h)
-            for (uint32_t ch = 0; ch < D; ++ch)
-                sink_buf[pos*(128*H) + h*128 + ch] = ggml_fp32_to_fp16(k_value(pos, h, ch));
-    for (uint32_t t = c.raw_begin; t < c.kv; ++t) {
-        const uint32_t slot = t % RING;
-        for (uint32_t h = 0; h < H; ++h)
-            for (uint32_t ch = 0; ch < D; ++ch)
-                raw_buf[slot*(128*H) + h*128 + ch] = ggml_fp32_to_fp16(k_value(t, h, ch));
-    }
-    const uint32_t probe_pos = 7, probe_slot = c.raw_begin % RING;
-    CHECK(ggml_fp16_to_fp32(sink_buf[probe_pos*(128*H) + 1*128 + 5]) ==
-              ggml_fp16_to_fp32(ggml_fp32_to_fp16(k_value(probe_pos, 1, 5))),
-          "cpu sink write at (pos*(128*H)+h*128+c) is not readable at the accessor's index");
-    CHECK(ggml_fp16_to_fp32(raw_buf[probe_slot*(128*H) + 0*128 + 9]) ==
-              ggml_fp16_to_fp32(ggml_fp32_to_fp16(k_value(c.raw_begin, 0, 9))),
-          "cpu raw write at (slot*(128*H)+h*128+c) is not readable at the accessor's index");
-    std::printf("[cpu] memcpy writes ok: %u sink elements, %u raw elements\n",
-                SINK*H*D, (c.kv - c.raw_begin)*H*D);
+    CHECK(!cpu_fa_supported,
+          "CPU accepted FLASH_ATTN_EXT with a KITTY source; it has no Kitty accessor");
 
     ggml_backend_buffer_free(L.k_pages->buffer);
     ggml_free(ctx);
@@ -304,12 +273,13 @@ static double run_backend_case(ggml_backend_t backend, uint32_t kv,
     uint32_t raw_reg  = raw_off;
     if (std::strcmp(mutate, "sink_off") == 0) sink_reg = sink_off - 512;
     if (std::strcmp(mutate, "raw_off")  == 0) raw_reg  = raw_off  - 512;
-    ggml_kitty_set_regions(L.k_fa, sink_reg, raw_reg, c.raw_len);
-    ggml_kitty_copy_regions(L.kt, L.k_fa);
+    // Set on the tensor FA reads: the backend takes the offsets from that node.
+    struct ggml_kitty_regions regions = { sink_reg, raw_reg, c.raw_len, true };
+    ggml_kitty_set_regions(L.kt, &regions);
 
-    uint32_t so = 0, ro = 0, rl = 0;
-    CHECK(ggml_kitty_get_regions(L.kt, &so, &ro, &rl) &&
-              so == sink_reg && ro == raw_reg && rl == c.raw_len,
+    struct ggml_kitty_regions reg_got = {};
+    CHECK(ggml_kitty_get_regions(L.kt, &reg_got) &&
+              reg_got.sink_off == sink_reg && reg_got.raw_off == raw_reg && reg_got.raw_len == c.raw_len,
           "region metadata must reach the permuted tensor FA reads");
 
     // ---- host data -------------------------------------------------------
@@ -593,8 +563,14 @@ int main(int argc, char ** argv) {
         if (!cpu_dev && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU) cpu_dev = d;
         if (!vk_dev && nm && std::strstr(nm, "Vulkan")) vk_dev = d;
     }
-    if (!cpu_dev || !vk_dev) {
-        std::printf("FAIL: need a CPU and a Vulkan device\n");
+    // 77 is the CTest skip convention: no Vulkan device is an environment gap,
+    // not a regression (see SKIP_RETURN_CODE in tools/CMakeLists.txt).
+    if (!vk_dev) {
+        std::printf("SKIP: no Vulkan device\n");
+        return 77;
+    }
+    if (!cpu_dev) {
+        std::printf("FAIL: no CPU device\n");
         return 1;
     }
 
@@ -605,16 +581,8 @@ int main(int argc, char ** argv) {
     std::printf("\n=== CPU contract pass (default CPU backend buffer) ===\n");
     for (uint32_t kv : kvs) run_cpu_pass(cpu, kv);
 
-    if (!cpu_fa_supported) {
-        std::printf("\nFINDING F0: the CPU backend refuses FLASH_ATTN_EXT with a KITTY source\n"
-                    "  (ggml/src/ggml-cpu/ggml-cpu.cpp:433-442) and GGML_TYPE_KITTY has\n"
-                    "  to_float = NULL (ggml/src/ggml.c:702-709). No CPU FA accessor exists in\n"
-                    "  this tree, so the FA comparison runs on Vulkan, the only backend that\n"
-                    "  implements the accessor.\n");
-    } else {
-        std::printf("\nNOTE: CPU backend reports FA support for KITTY; still running Vulkan\n"
-                    "  because the region accessor under test is the Vulkan one.\n");
-    }
+    std::printf("\nCPU refuses FLASH_ATTN_EXT with a KITTY source, as asserted above.\n"
+                "  Vulkan is the only backend with the Kitty K accessor, so the FA pass runs there.\n");
 
     std::printf("\n=== backend FA pass (mutation=%s, device=%s) ===\n",
                 mutate, ggml_backend_dev_name(vk_dev));

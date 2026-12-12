@@ -57,5 +57,62 @@ else()
         # Accessor test for the GQA-collapse / small-N FA shape: 48 query heads,
         # 8 KV heads, one query token, KV padded far beyond the cached tokens.
         add_subdirectory(kitty-gqa-test)
+        # Graph regression: the attention must be a descendant of every K write.
+        add_subdirectory(kitty-attn-order-test)
+        # Graph regression: a Kitty region descriptor must survive view, permute
+        # and reshape, and be dropped by a view that moves the buffer base.
+        add_subdirectory(kitty-region-propagate-test)
+        # One CTest entry per kitty harness, all under label "kitty", so one
+        # command runs everything: ctest --test-dir <build> -L kitty
+        if (LLAMA_BUILD_TESTS)
+            # kitty_tests and dump_cpp live in the core project; add it so one
+            # ctest run covers them too.
+            if (EXISTS "${LLAMA_KITTY_DIR}/CMakeLists.txt")
+                add_subdirectory("${LLAMA_KITTY_DIR}" "${CMAKE_BINARY_DIR}/kitty")
+            endif()
+
+            set(LLAMA_KITTY_MODEL "" CACHE FILEPATH
+                "kitty: GGUF model for the kitty-check ctest test. Empty: not registered.")
+
+            foreach(_t kitty-fa-test kitty-layout-test kitty-gqa-test kitty-attn-order-test kitty-region-propagate-test)
+                add_test(NAME ${_t} COMMAND ${_t})
+                # No Vulkan device is an environment gap, not a regression.
+                set_tests_properties(${_t} PROPERTIES LABELS kitty SKIP_RETURN_CODE 77)
+            endforeach()
+
+            if (LLAMA_KITTY_MODEL)
+                # Decodes a real model, so it only exists when a path is given.
+                add_test(NAME kitty-check COMMAND kitty-check
+                    -m "${LLAMA_KITTY_MODEL}" --n 512 --g 128 --boost 16 --eval-stride 32)
+                set_tests_properties(kitty-check PROPERTIES LABELS kitty)
+            else()
+                message(STATUS "kitty: kitty-check ctest test not registered; set -DLLAMA_KITTY_MODEL=<model.gguf> to add it")
+            endif()
+
+            # compare.py: the independent NumPy reference against dump_cpp bytes.
+            set(_kitty_python_ok OFF)
+            if (TARGET dump_cpp)
+                find_package(Python3 COMPONENTS Interpreter)
+                if (Python3_Interpreter_FOUND)
+                    execute_process(
+                        COMMAND ${Python3_EXECUTABLE} -c "import numpy"
+                        RESULT_VARIABLE _kitty_numpy
+                        OUTPUT_QUIET ERROR_QUIET)
+                    if (_kitty_numpy EQUAL 0)
+                        set(_kitty_python_ok ON)
+                    endif()
+                endif()
+            endif()
+
+            if (_kitty_python_ok)
+                add_test(NAME kitty-compare COMMAND
+                    ${Python3_EXECUTABLE} "${LLAMA_KITTY_DIR}/tests/compare.py"
+                    --exe $<TARGET_FILE:dump_cpp>
+                    --out "${CMAKE_CURRENT_BINARY_DIR}/kitty-compare")
+                set_tests_properties(kitty-compare PROPERTIES LABELS kitty)
+            else()
+                message(STATUS "kitty: compare.py ctest test not registered; needs the core project and python3 with numpy")
+            endif()
+        endif()
     endif()
 endif()

@@ -27,14 +27,21 @@ kitty-check -m model.gguf --n 2048 --g 128 --boost 16 --eval-stride 16 \
             --text-file <some text>
 ```
 
-Options: `--sink S` (must be 0), `--gate2-layer L`, `--gate2-slice S`,
-`--no-gate2`, `--no-gate3`, `--kl-dump`, `--no-pack`, `--ngl`, `--threads`.
+Options: `--gate2-layer L`, `--gate2-slice S`, `--no-pack`, `--ngl`,
+`--threads`, `--cache-k T`, `--cache-v T`, `--probe-k T` (T one of the cache
+types in `--help`; `--probe-k` rejects `f32`, which is the `--no-pack` control),
+`--ref logits.bin`, `--save-logits logits.bin`, `--ref-only`.
+
+Exit code: 0 when every gate passes, 1 when any gate fails. A gate that cannot
+measure (no reference logits, no attention capture, geometry mismatch, an oracle
+that does not reproduce `kitty_ref_attn` exactly) is a failure, not a skip.
 
 ## What it does, in order
 
 1. Loads the model with stock Vulkan, single sequence, no draft, no server.
-   K and V cache types are forced to `GGML_TYPE_F32`; if the engine refuses an
-   F32 K cache the harness stops instead of silently quantising.
+   K and V cache types default to `GGML_TYPE_F32` (`--cache-k` / `--cache-v`
+   override them). A run that writes back reconstructions stops unless K is
+   F32, because the F32 cache is what makes the bit-exact round trip possible.
 2. Decodes the prompt as `n/G` separate `llama_decode` calls of exactly `G`
    tokens each, so a slice boundary is always a group boundary. `n_ubatch` is
    `G`, so the engine never splits a slice internally.
@@ -74,8 +81,8 @@ Options: `--sink S` (must be 0), `--gate2-layer L`, `--gate2-slice S`,
   "KL(q5_1 || candidate)" number, which would be smaller because q5_1 is
   itself lossy.
 * A completed group is packed immediately on completion, as task C-2
-  specifies. The eventual recent-window design would keep the newest completed
-  group raw for one more group, so these numbers are if anything pessimistic.
+  specifies. The shipped cache keeps the newest group raw (up to 255 tokens),
+  so these numbers are if anything pessimistic.
 * `--no-pack` is the control: with it, gate 3 must print exactly 0.000000 and
   gate 2 still measures the kernel. Any non-zero KL under `--no-pack` means the
   harness itself is introducing divergence.

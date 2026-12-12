@@ -1,17 +1,11 @@
 // Kitty K accessor in the GQA-collapse / small-N flash-attention shape,
 // extended to the packed-page branch.
 //
-// Question this tool answers: given the production Kitty K layout
+// Layout under test (production Kitty K):
 //
-//   pages [128, 128*n_pages, H_kv]  GGML_TYPE_KITTY, 5248 B per (page, head)
+//   pages [128*128, n_pages, H_kv]  GGML_TYPE_KITTY, 5248 B per (page, head)
 //   sink  [128*H_kv, 32]            F16, element (pos, h, c) = pos*128H + h*128 + c
 //   raw   [128*H_kv, 256]           F16, same layout, slot = pos % 256
-//
-// does the Vulkan accessor (FA_DEQUANT4_KITTY) decode the right K for a decode
-// ubatch on a model with 48 query heads and 8 KV heads, i.e. in the shape where
-// llama.cpp's Vulkan FA dispatch collapses the row dimension to gqa_ratio = 6
-// (ggml-vulkan.cpp:9617) or, for 32 queries, runs the ordinary 48-head dispatch
-// with only part of the KV extent valid?
 //
 // The accessor has three address regimes, selected in this order:
 //
@@ -19,87 +13,30 @@
 //   pos + raw_len >= KV             raw ring    (F16, slot = pos % 256)
 //   otherwise                       packed page (2+2 bit, 5248 B per (page,head))
 //
-// Earlier runs of this tool covered the first two only, because with KV <= 256
-// every valid position lands in the ring (raw_begin == 32). This version packs
-// real groups with ggml_kitty_pack on the GPU, exactly as
-// src/llama-kv-cache-kitty.h does for a group wholly inside one ubatch, so the
-// page regime is read by FA.
+// Everything is built as the real cache builds it: one ggml context in production
+// order (pages, K view, sink, ring) in one buffer; region offsets taken from the
+// allocated pointers, never from ggml_nbytes(k); K permuted to [D, n_kv, H] with
+// the descriptor attached to the permuted tensor; raw_len = kitty_raw_len(used) +
+// (KV - used); queries and the causal mask in the model's layout.
 //
-// Everything is built the way the real cache builds it:
-//   * one ggml context, tensors created in the production order (pages, the K
-//     view over them, sink, raw ring), one backend buffer;
-//   * region offsets taken from the *allocated pointers*, never derived from
-//     ggml_nbytes(k);
-//   * k as llama_kv_cache::get_k returns it, permute(0,2,1,3), region metadata
-//     re-attached to the permuted tensor (a permute drops op_params);
-//   * raw_len = raw_len_for(used) + (KV - used), the value llama-graph.cpp:3264
-//     pushes, so KV - raw_len is the ring start;
-//   * q exactly as the model's attention gets it: contiguous [D, H_q, n_q]
-//     permuted to [D, n_q, H_q], so the query axis is strided by H_q*D;
-//   * an F16 causal mask of width KV = the padded cache capacity, -inf beyond
-//     the valid positions, exactly as llama_kv_cache::set_input_attn_mask
-//     writes it.
+// Oracles, both double precision and independent of the shader:
+//   ref  : attention over the reference K/V. Includes the page quantisation loss,
+//          so it is reported but is not the pass criterion.
+//   self : attention over the K the GPU should read per region (F16 for sink and
+//          ring, decoded pages for packed positions). This is the pass criterion.
+//   gap  : max |self - ref| on the CPU, printed so ref is interpretable.
 //
-// Two CPU oracles, both double precision and both independent of the shader:
-//   ref  : attention over the reference K/V (F16-rounded, as the cache stores
-//          sink/ring). Includes the 2+2-bit page loss, so it is reported but is
-//          not the pass criterion.
-//   self : attention over the K the GPU is *supposed* to read in each region:
-//          F16 for sink/ring, and the page bytes decoded with the canonical
-//          KittyKPage byte layout (kitty_format.h) for page positions. This is
-//          the addressing-sensitive number and is the pass criterion.
-//   gap  : max |self - ref| on the CPU, which is the size of the page
-//          quantisation error as seen by attention. Printed so the ref number is
-//          interpretable rather than mysterious.
+// Mutations (argv[1]) change only layout metadata, pack calls or uploaded bytes,
+// never the oracle, and must fail: sink_off | raw_off | raw_len | sink_h4 |
+// mask_keep | page_g1 | page_ng2 | page_data. Raising raw_len exposes unwritten
+// ring slots; lowering it is undetectable by construction, so it is not a mutation.
 //
-// The page address check reads the pages back and, for every (page, head,
-// channel, lane), compares
-//   * the value from the shader's own index expressions, and
-//   * the value from the canonical struct byte offsets,
-// element by element. Any disagreement is an addressing defect; the count is
-// reported per page. The same pass also compares the GPU page bytes against the
-// Kitty core's reference encoder (kitty::encode_k_page) and against the
-// reference K, so "the accessor is fine but the pack wrote garbage" cannot hide.
+// Negative controls must NOT change the result: none, stale (unwritten ring slots
+// filled with large values), stale_pages (slots beyond the packed set filled with
+// wrong pages), and carry_bad (self-test for the carry-assembly check).
 //
-// Mutations (argv[1]) change only the layout metadata, the pack calls or the
-// uploaded bytes, never the oracle, and must fail:
-//   sink_off | raw_off | raw_len | sink_h4 | mask_keep
-//   page_g1  | page_ng2 | page_data
-//     sink_off : sink_off - 512 bytes passed to the accessor
-//     raw_off  : raw_off  - 512 bytes passed to the accessor
-//     raw_len  : raw_len  + 32 (ring starts 32 positions early, reading slots
-//                the cache never wrote; the pages still hold those positions,
-//                so this is the one direction that can be detected)
-//     sink_h4  : sink written with a 4-head assumption (pos*4*128 + h*128)
-//     mask_keep: every mask column kept instead of -inf past the valid ones
-//     page_g1  : every pack call gets first_page = g + 1
-//     page_ng2 : only page 0 is packed, so page 1 stays stale
-//     page_data: the pack stage carries k_ref(pos+1) instead of k_ref(pos)
-//   Lowering raw_len (-32) is provably undetectable and is therefore not a
-//   mutation: pages cover every cached position, so a later threshold reads the
-//   same K from a packed page. Raising it exposes unwritten ring slots, which is
-//   what raw_len tests.
-//
-// Negative controls (argv[1]) must NOT change the result:
-//   none  : clean build
-//   stale : every ring slot the valid window did not write (a bounded cache
-//           reuses those without zeroing) is filled with |x| <= 20000. If this
-//           moved the result, masked columns would leak into the softmax.
-//   stale_pages : every page slot the pack did not write is filled with a
-//           plausible page encoded from the wrong tokens. If this moved the
-//           result, the accessor would be reading pages beyond the packed set.
-//   carry_bad   : self-test for the carry-assembly check below. The group head
-//           and the completing ubatch's tail are concatenated in the wrong
-//           order, so the check must report a difference. This mode only
-//           exercises that check; the accessor result still passes.
-//
-// The carry-assembly check packs one group the way src/llama-kv-cache-kitty.h
-// does whenever a group spans two ubatches (which is every group when ub <= 32,
-// the ubatch sizes the failing model runs): the group's head is kept
-// position-major, the completing ubatch's tail is concatenated onto it, the
-// joined buffer is flipped to [c, pos, h] and packed. With ub = 32 that split
-// is 96 + 32 positions. The result is required to be byte-identical to page 0,
-// which was packed from a whole-group stage.
+// The carry check packs a group split across two ubatches the way
+// src/llama-kv-cache-kitty.h does, and requires the page to match a whole-group pack.
 //
 // Usage: kitty-gqa-test [mode] [kv:used:nq ...]
 
@@ -108,6 +45,7 @@
 #include "ggml-backend.h"
 
 #include "kitty_format.h"
+#include "ggml-kitty/kitty_layout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -158,13 +96,6 @@ static float q_ref(uint32_t i, uint32_t h, uint32_t c) {
 }
 static float f16(float x) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(x)); }
 
-// llama-kv-cache-kitty.h:106-114, byte for byte.
-static uint32_t raw_len_for(uint32_t kv) {
-    if (kv <= SINK) return 0;
-    if (kv <  288)  return kv - SINK;
-    return GROUP + ((kv - SINK) % GROUP);
-}
-
 struct Case {
     uint32_t kv   = 512;   // padded cache capacity == K tensor extent == mask width
     uint32_t used = 352;   // cached tokens
@@ -183,7 +114,7 @@ static Geom geom(const Case & c) {
     Geom g;
     g.n_pages    = std::max(1u, (c.kv + GROUP - 1) / GROUP);
     g.n_groups   = c.used > SINK ? (c.used - SINK) / GROUP : 0;
-    g.raw_len    = raw_len_for(c.used) + (c.kv - c.used);
+    g.raw_len    = kitty_raw_len(c.used) + (c.kv - c.used);
     g.raw_begin  = c.kv - g.raw_len;
     g.pages_read = g.raw_begin > SINK ? (g.raw_begin - SINK) / GROUP : 0;
     return g;
@@ -216,10 +147,10 @@ static Layout make_graph(ggml_context * ctx, const Case & c, const Geom & G,
 
     if (kitty) {
         // llama-kv-cache.cpp:256-259
-        L.k_pages = ggml_new_tensor_3d(ctx, GGML_TYPE_KITTY, 128, (int64_t) G.n_pages*GROUP, HKV);
+        L.k_pages = ggml_new_tensor_3d(ctx, GGML_TYPE_KITTY, KITTY_GROUP_TOKENS*KITTY_CHANNELS, G.n_pages, HKV);
         L.k_view  = ggml_view_3d(ctx, L.k_pages, 128*HKV, c.kv, 1,
-                                 ggml_row_size(GGML_TYPE_KITTY, 128)*HKV,
-                                 ggml_row_size(GGML_TYPE_KITTY, 128)*HKV*c.kv, 0);
+                                 size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS)*HKV,
+                                 size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS)*HKV*c.kv, 0);
         L.k_sink  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128*HKV, SINK);
         L.k_raw   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128*HKV, RING);
         // One spare row so a movement that shifts the source by one token stays
@@ -247,15 +178,15 @@ static Layout make_graph(ggml_context * ctx, const Case & c, const Geom & G,
                     : ggml_concat(ctx, ggml_cont(ctx, head), ggml_cont(ctx, tail), 1);
                 ggml_tensor * gv3  = ggml_view_3d(ctx, gpos, 128, HKV, 128, nb_head, nb_pos, 0);
                 ggml_tensor * ghm  = ggml_cont(ctx, ggml_permute(ctx, gv3, 0, 2, 1, 3));
-                L.pack_carry = ggml_kitty_pack(ctx, ghm, L.k_pages, 0, (int32_t) G.n_groups, 1, 16);
+                L.pack_carry = ggml_kitty_pack(ctx, ghm, L.k_pages, 0, (int32_t) G.n_groups, 1);
             }
         }
 
         // get_k(): [D, H_kv, n_kv, n_stream] over the cache tensor.
         ggml_tensor * kv4 = ggml_view_4d(ctx, L.k_view, D, HKV, c.kv, 1,
-                                         ggml_row_size(GGML_TYPE_KITTY, 128),
-                                         ggml_row_size(GGML_TYPE_KITTY, 128*HKV),
-                                         ggml_row_size(GGML_TYPE_KITTY, 128*HKV*c.kv), 0);
+                                         size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS),
+                                         size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS)*HKV,
+                                         size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS)*HKV*c.kv, 0);
         L.k_fa = ggml_permute(ctx, kv4, 0, 2, 1, 3);
 
         // The pack nodes must exist before the context is allocated (their
@@ -266,7 +197,7 @@ static Layout make_graph(ggml_context * ctx, const Case & c, const Geom & G,
         for (uint32_t g = 0; g < G.n_groups; ++g) {
             const int32_t first_token = (int32_t) (SINK + g*GROUP);
             L.pack.push_back(ggml_kitty_pack(ctx, L.k_stage, L.k_pages,
-                                             first_token, (int32_t) g, 1, 16));
+                                             first_token, (int32_t) g, 1));
         }
         if (alt_dest || alt_sub) {
             const uint32_t n = alt_sub ? std::min(1u, G.n_groups) : G.n_groups;
@@ -274,7 +205,7 @@ static Layout make_graph(ggml_context * ctx, const Case & c, const Geom & G,
                 const int32_t first_token = (int32_t) (SINK + g*GROUP);
                 const int32_t first_page  = alt_dest ? (int32_t) (g + 1) : (int32_t) g;
                 L.pack_alt.push_back(ggml_kitty_pack(ctx, L.k_stage, L.k_pages,
-                                                     first_token, first_page, 1, 16));
+                                                     first_token, first_page, 1));
             }
         }
     } else {
@@ -447,18 +378,19 @@ static Result run_case(ggml_backend_t backend, const Case & c, bool kitty,
         if (std::strcmp(mutate, "raw_off")  == 0) raw_reg     = raw_off  - 512;
         if (std::strcmp(mutate, "raw_len")  == 0) raw_len_reg = raw_len  + 32;
 
-        ggml_kitty_set_regions(L.k_view, sink_reg, raw_reg, raw_len_reg);
-        ggml_kitty_copy_regions(L.k_fa, L.k_view);
+        // Set on the tensor FA reads: the backend takes the offsets from that node.
+        struct ggml_kitty_regions regions = { sink_reg, raw_reg, raw_len_reg, true };
+        ggml_kitty_set_regions(L.k_fa, &regions);
 
-        uint32_t so = 0, ro = 0, rl = 0;
-        CHECK(ggml_kitty_get_regions(L.k_fa, &so, &ro, &rl) &&
-              so == sink_reg && ro == raw_reg && rl == raw_len_reg,
+        struct ggml_kitty_regions got = {};
+        CHECK(ggml_kitty_get_regions(L.k_fa, &got) &&
+              got.sink_off == sink_reg && got.raw_off == raw_reg && got.raw_len == raw_len_reg,
               "region metadata did not reach the permuted K tensor");
 
         CHECK(sink_off > 0 && raw_off > sink_off, "region offsets are not ordered");
         CHECK(size_t(raw_off) + size_t(RING)*128*HKV*2 <= ggml_backend_buffer_get_size(L.k_pages->buffer),
               "raw region is outside the buffer");
-        CHECK(G.raw_begin == c.used - raw_len_for(c.used) && G.raw_begin >= SINK && G.raw_begin <= c.used,
+        CHECK(G.raw_begin == c.used - kitty_raw_len(c.used) && G.raw_begin >= SINK && G.raw_begin <= c.used,
               "pushed raw_len starts the ring at %u (used=%u)", G.raw_begin, c.used);
         CHECK(G.pages_read <= G.n_groups, "accessor would read %u pages but only %u are packed",
               G.pages_read, G.n_groups);
@@ -466,7 +398,7 @@ static Result run_case(ggml_backend_t backend, const Case & c, bool kitty,
         if (verbose) {
             std::printf("  pages nbytes=%llu  %u page slots, %u packed group(s), %u read by FA\n",
                         (unsigned long long) ggml_nbytes(L.k_pages),
-                        (unsigned) L.k_pages->ne[1] / GROUP, G.n_groups, G.pages_read);
+                        (unsigned) L.k_pages->ne[1], G.n_groups, G.pages_read);
             std::printf("  sink_off=%u raw_off=%u raw_len=%u raw_begin=%u\n",
                         sink_off, raw_off, raw_len, G.raw_begin);
         }
@@ -914,7 +846,9 @@ int main(int argc, char ** argv) {
         std::printf("device[%zu]: %s type=%d\n", i, nm, int(ggml_backend_dev_type(d)));
         if (!vk_dev && nm && std::strstr(nm, "Vulkan")) vk_dev = d;
     }
-    if (!vk_dev) { std::printf("FAIL: no Vulkan device\n"); return 1; }
+    // 77 is the CTest skip convention: no Vulkan device is an environment gap,
+    // not a regression (see SKIP_RETURN_CODE in tools/CMakeLists.txt).
+    if (!vk_dev) { std::printf("SKIP: no Vulkan device\n"); return 77; }
 
     ggml_backend_t vk = ggml_backend_dev_init(vk_dev, nullptr);
     if (!vk) { std::printf("FAIL: backend init\n"); return 1; }
@@ -923,6 +857,7 @@ int main(int argc, char ** argv) {
                 mutate, ggml_backend_dev_name(vk_dev));
 
     int n_expect_pass = 0, n_pass = 0;
+    int n_relevant = 0, n_detected = 0;
     for (const Case & c : cases) {
         const Geom G = geom(c);
         char tag[96];
@@ -956,22 +891,31 @@ int main(int argc, char ** argv) {
                 else ++failures;
             } else if (!relevant) {
                 // nothing to detect here
-            } else if (pass) {
-                std::printf("FAIL: mutation '%s' was not detected at %s\n", mutate, tag);
-                ++failures;
+            } else {
+                ++n_relevant;
+                if (pass) {
+                    std::printf("FAIL: mutation '%s' was not detected at %s\n", mutate, tag);
+                    ++failures;
+                } else {
+                    ++n_detected;
+                }
             }
         }
         std::printf("\n");
     }
 
+    if (expect_fail && n_detected == 0) {
+        std::printf("FAIL: mutation '%s' was not detected by any case (%d applicable)\n",
+                    mutate, n_relevant);
+        ++failures;
+    }
+
     std::printf("=== summary mode=%s: %d/%d comparisons pass as expected, %d failures ===\n",
                 mutate, n_pass, n_expect_pass, failures);
-    if (!expect_fail) {
-        std::printf("RESULT: %s\n", failures == 0 ? "PASS" : "FAIL");
-    } else {
-        std::printf("RESULT: %s (mutation detected everywhere it applies)\n",
-                    failures == 0 ? "PASS" : "FAIL");
+    if (expect_fail) {
+        std::printf("    mutation detected in %d of %d applicable cases\n", n_detected, n_relevant);
     }
+    std::printf("RESULT: %s\n", failures == 0 ? "PASS" : "FAIL");
 
     ggml_backend_free(vk);
     return failures == 0 ? 0 : 1;

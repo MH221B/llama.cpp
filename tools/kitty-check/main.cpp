@@ -53,7 +53,6 @@ struct options {
     int n            = 2048;  // prompt length, multiple of G
     int g            = 128;   // Kitty group length
     int boost        = 16;    // standard Kitty; 32 is Kitty-Pro
-    int sink         = 0;     // S; must be 0 for this harness
     int n_gpu_layers = 999;
     int threads      = 12;
 
@@ -61,9 +60,6 @@ struct options {
     int gate2_layer  = 0;     // model layer used for the attention spot-check
     int gate2_slice  = 1;     // slice whose attention is captured (1 = one packed group)
 
-    bool gate2       = true;
-    bool gate3       = true;
-    bool kl_dump     = false;
     bool no_pack     = false;  // control: read K rows but never write reconstructions back
     bool ref_only    = false;  // produce/save reference logits and stop
 };
@@ -96,6 +92,9 @@ static void die(const std::string & msg) {
     std::exit(1);
 }
 
+// main() exits non-zero when a gate reported a failure.
+static int g_failures = 0;
+
 static std::string read_file(const std::string & path) {
     FILE * f = std::fopen(path.c_str(), "rb");
     if (!f) die("cannot open " + path);
@@ -107,6 +106,10 @@ static std::string read_file(const std::string & path) {
     return out;
 }
 
+static const char * kCacheTypes = "f32|f16|q8_0|q5_1|q5_0|q4_1|q4_0";
+
+// Shared by --cache-k, --cache-v, --probe-k and --help, so a name is advertised
+// exactly when it is accepted.
 static ggml_type parse_cache_type(const std::string & name) {
     if (name == "f32")  return GGML_TYPE_F32;
     if (name == "f16")  return GGML_TYPE_F16;
@@ -115,7 +118,7 @@ static ggml_type parse_cache_type(const std::string & name) {
     if (name == "q5_0") return GGML_TYPE_Q5_0;
     if (name == "q4_1") return GGML_TYPE_Q4_1;
     if (name == "q4_0") return GGML_TYPE_Q4_0;
-    die("unknown cache type '" + name + "' (use f32, f16, q8_0, q5_1, q5_0, q4_1 or q4_0)");
+    die("unknown cache type '" + name + "' (use " + kCacheTypes + ")");
     return GGML_TYPE_F32;
 }
 
@@ -143,6 +146,14 @@ static void probe_round_trip(ggml_type type, float * row, int64_t k,
         case GGML_TYPE_Q5_1:
             quantize_row_q5_1_ref(row, (block_q5_1 *) scratch->data(), k);
             dequantize_row_q5_1((const block_q5_1 *) scratch->data(), row, k);
+            break;
+        case GGML_TYPE_Q5_0:
+            quantize_row_q5_0_ref(row, (block_q5_0 *) scratch->data(), k);
+            dequantize_row_q5_0((const block_q5_0 *) scratch->data(), row, k);
+            break;
+        case GGML_TYPE_Q4_1:
+            quantize_row_q4_1_ref(row, (block_q4_1 *) scratch->data(), k);
+            dequantize_row_q4_1((const block_q4_1 *) scratch->data(), row, k);
             break;
         case GGML_TYPE_Q4_0:
             quantize_row_q4_0_ref(row, (block_q4_0 *) scratch->data(), k);
@@ -539,25 +550,24 @@ int main(int argc, char ** argv) {
         else if (a == "--n")                   opt.n = std::stoi(next("--n"));
         else if (a == "--g")                   opt.g = std::stoi(next("--g"));
         else if (a == "--boost")               opt.boost = std::stoi(next("--boost"));
-        else if (a == "--sink")                opt.sink = std::stoi(next("--sink"));
         else if (a == "--ngl")                 opt.n_gpu_layers = std::stoi(next("--ngl"));
         else if (a == "--threads")             opt.threads = std::stoi(next("--threads"));
         else if (a == "--eval-stride")         opt.eval_stride = std::stoi(next("--eval-stride"));
         else if (a == "--gate2-layer")         opt.gate2_layer = std::stoi(next("--gate2-layer"));
         else if (a == "--gate2-slice")         opt.gate2_slice = std::stoi(next("--gate2-slice"));
-        else if (a == "--no-gate2")            opt.gate2 = false;
-        else if (a == "--no-gate3")            opt.gate3 = false;
-        else if (a == "--kl-dump")             opt.kl_dump = true;
         else if (a == "--no-pack")             opt.no_pack = true;
         else if (a == "--ref-only")            opt.ref_only = true;
         else if (a == "-h" || a == "--help") {
             std::printf("usage: kitty-check -m model.gguf [--n 2048] [--g 128] [--boost 16]\n"
-                        "                   [--sink 0] [--text-file path] [--eval-stride 64]\n"
-                        "                   [--cache-k f32] [--cache-v f32]\n"
+                        "                   [--text-file path] [--eval-stride 64]\n"
+                        "                   [--cache-k %s] [--cache-v %s]\n"
                         "                   [--ref logits.bin] [--save-logits logits.bin]\n"
-                        "                   [--gate2-layer 0] [--gate2-slice 1] [--no-gate2]\n"
-                        "                   [--no-gate3] [--no-pack] [--kl-dump]\n"
-                        "                   [--ref-only] [--probe-k f32|f16|q8_0|q5_1|q4_0]\n");
+                        "                   [--gate2-layer 0] [--gate2-slice 1] [--no-pack]\n"
+                        "                   [--ref-only]\n"
+                        "                   [--probe-k f16|q8_0|q5_1|q5_0|q4_1|q4_0]\n"
+                        "\n"
+                        "exit code: 0 when every gate passes, 1 when any gate fails\n",
+                        kCacheTypes, kCacheTypes);
             return 0;
         } else {
             die("unknown argument " + a);
@@ -568,9 +578,8 @@ int main(int argc, char ** argv) {
     if (opt.g < 1) die("--g must be >= 1");
     if (opt.n < opt.g) die("--n must be at least --g");
     if (opt.n % opt.g != 0) die("--n must be a multiple of --g");
-    if (opt.sink != 0) {
-        die("--sink is non-zero: the engine exposes no sink metadata for this model and this "
-            "harness only implements S = 0 group boundaries (n*G)");
+    if (opt.gate2_slice < 0 || opt.gate2_slice >= opt.n / opt.g) {
+        die("--gate2-slice must be in [0, --n/--g); there is no slice to capture otherwise");
     }
 
     llama_backend_init();
@@ -634,7 +643,7 @@ int main(int argc, char ** argv) {
 
     static capture_state cap;
     cap.target_layer = opt.gate2_layer;
-    cparams.cb_eval = opt.gate2 ? capture_cb : nullptr;
+    cparams.cb_eval = capture_cb;
     cparams.cb_eval_user_data = &cap;
 
     llama_context * ctx = llama_init_from_model(model, cparams);
@@ -787,7 +796,7 @@ int main(int argc, char ** argv) {
     std::vector<uint8_t> readback;
     std::vector<uint8_t> probe_scratch;
 
-    const int capture_slice = (opt.gate2 && n_groups > opt.gate2_slice) ? opt.gate2_slice : -1;
+    const int capture_slice = opt.gate2_slice;
 
     h.cur_pos = 0;
 
@@ -893,21 +902,26 @@ int main(int argc, char ** argv) {
     if (!do_pack) {
         std::printf("  SKIPPED: no packing in this run, nothing was written back\n");
     } else {
+        const bool ok = g1_mismatch == 0;
         std::printf("  groups flushed      : %lld\n", g1_groups);
         std::printf("  floats compared     : %lld\n", g1_floats);
         std::printf("  bit mismatches      : %lld\n", g1_mismatch);
-        std::printf("  result              : %s\n", g1_mismatch == 0 ? "BIT-EXACT" : "MISMATCH");
+        std::printf("  result              : %s\n",
+                    ok ? "PASS (bit-exact)" : "FAIL (mismatch)");
+        if (!ok) ++g_failures;
     }
     std::fflush(stdout);
 
     // =====================================================================
     // gate 2
     // =====================================================================
-    if (opt.gate2) {
-        std::printf("\n=== gate 2: attention equivalence spot-check ===\n");
-
-        if (capture_slice < 0 || !cap.done) {
-            std::printf("  SKIPPED: no live attention capture available\n");
+    std::printf("\n=== gate 2: attention equivalence spot-check ===\n");
+    {
+        if (!cap.done) {
+            std::printf("  FAIL: the capture did not fire, so nothing was measured\n"
+                        "        (saw %d flash-attn nodes during the captured decode)\n", cap.total);
+            std::printf("  result              : FAIL (no measurement)\n");
+            ++g_failures;
         } else {
             const int G = opt.g;
             const int n_tok = cap.n_tokens;
@@ -945,7 +959,9 @@ int main(int argc, char ** argv) {
                             "           configs A and C, so this gate does not apply to it.\n",
                             ggml_type_name(cap.k_m.type), ggml_type_name(cap.v_m.type));
             } else if (!shapes_ok) {
-                std::printf("  SKIPPED: captured tensor geometry does not match the model\n");
+                std::printf("  FAIL: captured tensor geometry does not match the model\n");
+                std::printf("  result              : FAIL (no measurement)\n");
+                ++g_failures;
             } else {
                 // Q of the query token, [Hq][D]
                 std::vector<float> q_row((size_t) Hq * D);
@@ -1056,6 +1072,11 @@ int main(int argc, char ** argv) {
                 }
                 std::printf("  oracle validation   : max |single-query oracle - kitty_ref_attn| = %.3g"
                             " over %ld values\n", val_max, val_n);
+                if (val_max != 0.0) {
+                    std::printf("  FAIL: the oracle does not reproduce kitty_ref_attn exactly;\n"
+                                "        the comparison below is not trustworthy\n");
+                    ++g_failures;
+                }
 
                 // ---- gate 2 proper ---------------------------------------
                 std::vector<float> ora((size_t) Hq * D, 0.0f);
@@ -1094,21 +1115,23 @@ int main(int argc, char ** argv) {
                 std::printf("  with fp16-staged Q  : max abs = %.6g, rms = %.6g\n",
                             max_abs16, rms16);
                 std::printf("  oracle magnitude    : max |oracle| = %.6g\n", ore_max);
+                const bool g2_ok = max_abs <= 0.002 && rel_l2 <= 0.005;
                 std::printf("  result              : %s (criterion: max abs <= 0.002 and rel L2 <= 0.005)\n",
-                            (max_abs <= 0.002 && rel_l2 <= 0.005) ? "PASS" : "FAIL");
+                            g2_ok ? "PASS" : "FAIL");
+                if (!g2_ok) ++g_failures;
             }
         }
-        std::fflush(stdout);
     }
+    std::fflush(stdout);
 
     // =====================================================================
     // gate 3
     // =====================================================================
-    if (opt.gate3) {
-        std::printf("\n=== gate 3: quality (full-vocabulary KL, reference || candidate) ===\n");
-
+    std::printf("\n=== gate 3: quality (full-vocabulary KL, reference || candidate) ===\n");
+    {
         if (ref_logits.empty()) {
-            std::printf("  SKIPPED: no reference logits\n");
+            std::printf("  FAIL: no reference logits, so there is nothing to compare against\n");
+            ++g_failures;
         } else {
             std::vector<double> kls;
             int top1_agree = 0, top1_total = 0;
@@ -1150,19 +1173,11 @@ int main(int argc, char ** argv) {
                 const int ak = (int) (std::max_element(kl.begin(), kl.end()) - kl.begin());
                 if (as == ak) ++top1_agree;
                 ++top1_total;
-
-                if (opt.kl_dump) {
-                    // probability the stock run puts on its own top token: shows
-                    // how much of a position's KL is simply "1 - p_top"
-                    double pt = 0.0;
-                    for (int v = 0; v < n_vocab; ++v) pt = std::max(pt, std::exp((double) sl[v] - ls));
-                    std::printf("    pos %5d  KL %.8f  p_top %.6f  top1 %s\n",
-                                pos, klv, pt, as == ak ? "same" : "DIFF");
-                }
             }
 
             if (kls.empty()) {
-                std::printf("  SKIPPED: no comparable positions\n");
+                std::printf("  FAIL: no position had logits in both runs, so nothing was compared\n");
+                ++g_failures;
             } else {
                 std::sort(kls.begin(), kls.end());
                 double mean = 0.0;
@@ -1182,13 +1197,15 @@ int main(int argc, char ** argv) {
                 std::printf("  top-1 agreement     : %d / %d = %.2f%%\n",
                             top1_agree, top1_total,
                             100.0 * (double) top1_agree / (double) std::max(top1_total, 1));
+                const bool g3_ok = mean <= 0.02 && kls[p99i] <= 0.2;
                 std::printf("  gate                : mean %.6f (<= 0.02) %s, p99 %.6f (<= 0.2) %s\n",
                             mean, mean <= 0.02 ? "PASS" : "FAIL",
                             kls[p99i], kls[p99i] <= 0.2 ? "PASS" : "FAIL");
+                if (!g3_ok) ++g_failures;
             }
         }
-        std::fflush(stdout);
     }
+    std::fflush(stdout);
 
     // =====================================================================
     // memory
@@ -1210,9 +1227,11 @@ int main(int argc, char ** argv) {
                 (double) (shadow_bytes + plane_bytes) / (1024.0 * 1024.0));
     std::fflush(stdout);
 
+    std::printf("\nRESULT: %s (%d failing gate(s))\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
+
     llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();
 
-    return 0;
+    return g_failures == 0 ? 0 : 1;
 }

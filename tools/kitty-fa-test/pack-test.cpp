@@ -18,7 +18,6 @@ static constexpr uint32_t G      = 128;
 static constexpr uint32_t H      = 2;
 static constexpr uint32_t NPAGE  = 4;     // total pages in the tensor
 static constexpr uint32_t NSTAGE = 256;   // stage rows
-static constexpr uint32_t BOOST  = 16;
 
 static int failures = 0;
 
@@ -43,25 +42,21 @@ static float k_value(uint32_t t, uint32_t h, uint32_t c) {
 int main(int argc, char ** argv) {
     const char * mode = (argc > 1) ? argv[1] : nullptr;
 
-    if (mode && (std::strcmp(mode, "boost17") == 0 || std::strcmp(mode, "noncontig") == 0)) {
-        // Rejection tests: each must abort in the builder. Exiting zero here
-        // means the guard is missing, so the harness treats success as failure.
+    if (mode && std::strcmp(mode, "noncontig") == 0) {
+        // Rejection test: a strided stage must abort in the builder. Exiting
+        // zero here means the guard is missing, so the harness treats success
+        // as failure.
         ggml_init_params rip = { 8u * 1024u * 1024u, nullptr, true };
         ggml_context * rctx = ggml_init(rip);
         ggml_tensor * rstage = ggml_new_tensor_3d(rctx, GGML_TYPE_F16, D, NSTAGE, H);
-        ggml_tensor * rpages = ggml_new_tensor_3d(rctx, GGML_TYPE_KITTY, D, NPAGE * G, H);
+        ggml_tensor * rpages = ggml_new_tensor_3d(rctx, GGML_TYPE_KITTY, D * G, NPAGE, H);
 
-        if (std::strcmp(mode, "boost17") == 0) {
-            std::printf("boost17: building with boost=17 — must abort\n");
-            ggml_kitty_pack(rctx, rstage, rpages, 0, 0, 1, /* boost */ 17);
-        } else {
-            std::printf("noncontig: building with a strided stage — must abort\n");
-            // Half the rows with a doubled row stride: the view fits inside the
-            // source, so the only failure available is the contiguity guard.
-            ggml_tensor * view = ggml_view_3d(rctx, rstage, D, NSTAGE / 2, H,
-                                              rstage->nb[1] * 2, rstage->nb[2], 0);
-            ggml_kitty_pack(rctx, view, rpages, 0, 0, 1, BOOST);
-        }
+        std::printf("noncontig: building with a strided stage - must abort\n");
+        // Half the rows with a doubled row stride: the view fits inside the
+        // source, so the only failure available is the contiguity guard.
+        ggml_tensor * view = ggml_view_3d(rctx, rstage, D, NSTAGE / 2, H,
+                                          rstage->nb[1] * 2, rstage->nb[2], 0);
+        ggml_kitty_pack(rctx, view, rpages, 0, 0, 1);
 
         std::printf("FAIL: %s was accepted, guard missing\n", mode);
         return 1;
@@ -88,22 +83,22 @@ int main(int argc, char ** argv) {
     ggml_context * ctx = ggml_init(ip);
 
     ggml_tensor * stage = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, NSTAGE, H);
-    ggml_tensor * pages = ggml_new_tensor_3d(ctx, GGML_TYPE_KITTY, D, NPAGE * G, H);
+    ggml_tensor * pages = ggml_new_tensor_3d(ctx, GGML_TYPE_KITTY, D * G, NPAGE, H);
 
     // pages 1 and 2 come from stage rows 0..255
     const int32_t first_token = 0;
     const int32_t first_page  = 1;
     const int32_t n_pages     = 2;
 
-    ggml_tensor * node = ggml_kitty_pack(ctx, stage, pages, first_token, first_page, n_pages, BOOST);
+    ggml_tensor * node = ggml_kitty_pack(ctx, stage, pages, first_token, first_page, n_pages);
 
     if (!ggml_backend_alloc_ctx_tensors(ctx, backend)) {
         std::printf("FAIL: alloc_ctx_tensors\n"); return 1;
     }
 
     std::printf("pages nbytes=%llu (expect %u)\n",
-                (unsigned long long) ggml_nbytes(pages), NPAGE * G * 41u * H);
-    CHECK(ggml_nbytes(pages) == (uint64_t) NPAGE * G * 41u * H, "page tensor size");
+                (unsigned long long) ggml_nbytes(pages), NPAGE * KITTY_PAGE_BYTES * H);
+    CHECK(ggml_nbytes(pages) == (uint64_t) NPAGE * KITTY_PAGE_BYTES * H, "page tensor size");
 
     std::vector<uint16_t> stage_host(size_t(NSTAGE) * H * D);
     for (uint32_t t = 0; t < NSTAGE; ++t)

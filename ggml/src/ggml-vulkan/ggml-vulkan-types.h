@@ -445,6 +445,14 @@ enum FaCodePath {
     FA_COOPMAT2,
 };
 
+// Which FA code paths can decode a K or V element type. F16 is a direct
+// load; every other type goes through a dequant accessor.
+struct vk_fa_type_support {
+    bool scalar;
+    bool cm1;
+    bool cm2;
+};
+
 struct vk_fa_pipeline_state {
     uint32_t HSK, HSV;
     uint32_t Br, Bc;

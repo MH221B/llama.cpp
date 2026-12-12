@@ -16,8 +16,7 @@ target_sources(kitty-gqa-test PRIVATE
     "${LLAMA_KITTY_DIR}/kitty_quant.cpp"
     "${LLAMA_KITTY_DIR}/kitty_dequant.cpp"
     "${LLAMA_KITTY_DIR}/kitty_page.cpp"
-    "${LLAMA_KITTY_DIR}/kitty_value.cpp"
-    "${LLAMA_KITTY_DIR}/kitty_regions.cpp")
+    "${LLAMA_KITTY_DIR}/kitty_value.cpp")
 
 target_include_directories(kitty-gqa-test PRIVATE
     "${LLAMA_KITTY_DIR}"

@@ -21,6 +21,12 @@
 #include "flash_attn_base.glsl"
 #if !defined(BFLOAT16)
 #include "flash_attn_dequant.glsl"
+
+// Kitty region fields come from the FA push constants.
+FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx, uint kv_pos) {
+    return dequantize4_ctx(ib, iqs, a_offset, binding_idx, kv_pos,
+                           p.nb11, p.nb12, p.nb13, KV, p.nek2, ik2);
+}
 #endif
 
 // These need to be supported N,M values for a MatBc x MatBr x 16 coopmatmuladd

@@ -1,5 +1,12 @@
 include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 
+# httplib.h refuses to compile below Windows 10. llama-common gets this from
+# cpp-httplib through a PUBLIC definition, but server-context includes the
+# header directly without linking the vendored target.
+if (WIN32 AND NOT MSVC)
+    add_compile_definitions(_WIN32_WINNT=0x0A00)
+endif()
+
 # server-context containing the core server logic, used by llama-server and CLI
 
 set(TARGET server-context)

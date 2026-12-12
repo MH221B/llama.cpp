@@ -4,6 +4,8 @@
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
 
+#include "ggml-kitty/kitty_layout.h"
+
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
 
@@ -1457,14 +1459,37 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat2(const vk_device& device
     return result;
 }
 
+// A type appears here only if a shader path can decode it; the default refuses
+// instead of inventing support. F16 is read directly, not through an accessor.
+static vk_fa_type_support ggml_vk_fa_type_support(ggml_type type) {
+    switch (type) {
+    case GGML_TYPE_F16:
+    case GGML_TYPE_F32:
+    case GGML_TYPE_BF16:
+    case GGML_TYPE_Q4_0:
+    case GGML_TYPE_Q4_1:
+    case GGML_TYPE_Q5_0:
+    case GGML_TYPE_Q5_1:
+    case GGML_TYPE_Q8_0:
+    case GGML_TYPE_IQ4_NL:
+        return { true, true, true };
+    // Kitty K and Kitty V have only a scalar accessor: CM2 loads K directly and
+    // CM1-flip uses stride-derived addresses, so both bypass the packed layout.
+    case GGML_TYPE_KITTY:
+    case GGML_TYPE_KITTY_V:
+        return { true, false, false };
+    default:
+        return { false, false, false };
+    }
+}
+
 vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, uint32_t n_kv_heads, ggml_type k_type, ggml_type v_type, bool f32acc, uint32_t qk_ratio, bool kv_rows, bool allow_flip) {
-    // Kitty K is only implemented in the scalar accessor path. CM2 has its own
-    // direct K loading and CM1-flip reads stride-derived addresses, so neither
-    // may run for this type until their accessors exist. Kitty V is the same:
-    // its block layout is only decoded by the scalar V accessor.
-    FaCodePath path = (k_type == GGML_TYPE_KITTY || v_type == GGML_TYPE_KITTY_V) ? FA_SCALAR :
-                      device->coopmat2 ? FA_COOPMAT2 :
-                      device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
+    const vk_fa_type_support k_support = ggml_vk_fa_type_support(k_type);
+    const vk_fa_type_support v_support = ggml_vk_fa_type_support(v_type);
+    FaCodePath path = (device->coopmat2 && k_support.cm2 && v_support.cm2) ? FA_COOPMAT2 :
+                      (device->coopmat1_fa_support && k_support.cm1 && v_support.cm1) ? FA_COOPMAT1 :
+                      FA_SCALAR;
+    GGML_ASSERT(k_support.scalar && v_support.scalar);
 
     if (path == FA_COOPMAT2 && k_type == GGML_TYPE_BF16 && !device->coopmat2_bf16_support) {
         path = FA_COOPMAT1;
@@ -2499,6 +2524,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     for (auto &fa : device->pipeline_flash_attn_f32_f16) {
         if (fa.first.path != FA_SCALAR) continue;
+        if (!ggml_vk_fa_type_support(fa.first.k_type).scalar ||
+            !ggml_vk_fa_type_support(fa.first.v_type).scalar) {
+            GGML_ABORT("FA scalar pipeline requested for a type without a scalar accessor");
+        }
         const uint32_t Br = fa.first.Br;
         const uint32_t Bc = fa.first.Bc;
         const bool aligned = fa.first.aligned;
@@ -2551,6 +2580,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (device->coopmat1_fa_support) {
         for (auto &fa : device->pipeline_flash_attn_f32_f16) {
             if (fa.first.path != FA_COOPMAT1) continue;
+            if (!ggml_vk_fa_type_support(fa.first.k_type).cm1 ||
+                !ggml_vk_fa_type_support(fa.first.v_type).cm1) {
+                GGML_ABORT("FA coopmat1 pipeline requested for a type without a coopmat1 accessor");
+            }
             const uint32_t Br = fa.first.Br;
             const uint32_t Bc = fa.first.Bc;
             const bool aligned = fa.first.aligned;
@@ -2600,6 +2633,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (device->coopmat2) {
         for (auto &fa : device->pipeline_flash_attn_f32_f16) {
             if (fa.first.path != FA_COOPMAT2) continue;
+            if (!ggml_vk_fa_type_support(fa.first.k_type).cm2 ||
+                !ggml_vk_fa_type_support(fa.first.v_type).cm2) {
+                GGML_ABORT("FA coopmat2 pipeline requested for a type without a coopmat2 accessor");
+            }
             const uint32_t Br = fa.first.Br;
             const uint32_t Bc = fa.first.Bc;
             const bool aligned = fa.first.aligned;
@@ -9540,7 +9577,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // dequant K/V once into an f16 scratch, reordered KV layout so FA can read without a stride
     auto is_dense_kv_cache = [](const ggml_tensor * t) {
-        return t->nb[0] == ggml_type_size(t->type) &&
+        // A Kitty K page is its own block; the FA accessor reads it directly and
+        // it must never enter the dequant scratch path.
+        return t->type != GGML_TYPE_KITTY &&
+               t->nb[0] == ggml_type_size(t->type) &&
                t->nb[2] == ggml_row_size(t->type, t->ne[0]) &&
                t->nb[1] == t->nb[2] * t->ne[2] &&
                (t->ne[3] == 1 || t->nb[3] == t->nb[1] * t->ne[1]);
@@ -9692,9 +9732,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    const bool kitty_k = k->type == GGML_TYPE_KITTY;
+
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
     const uint32_t q_stride_eff = gqa_ratio > 1 ? (uint32_t)(nbq2 / ggml_type_size(q->type)) : q_stride;
-    uint32_t k_stride = (uint32_t)(nbk1 / ggml_type_size(k->type));
+    // Kitty's accessor addresses pages by position, not by this stride. Divide by
+    // the token slice, not the page-sized type_size, so the probes below keep their answers.
+    uint32_t k_stride = (uint32_t)(nbk1 / (kitty_k ? (KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS) : ggml_type_size(k->type)));
     uint32_t v_stride = (uint32_t)(nbv1 / ggml_type_size(v->type));
 
     // For F32, the shader treats it as a block of size 4 (for vec4 loads)
@@ -10086,17 +10130,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     // Kitty K carries its region layout in the unioned nb11/nb12/nb13 slots.
-    // The offsets come from the tensor, not from its size: the sink and raw
-    // ring sit after the packed pages, and ggml_nbytes(k) equals only the page
-    // extent when the tensor spans the whole cache capacity — false for the KV
-    // view handed to attention.
-    const bool kitty_k = k->type == GGML_TYPE_KITTY;
+    // The offsets come from the tensor, not from its size: ggml_nbytes(k) equals
+    // the page extent only at full capacity, not for the KV view attention gets.
     uint32_t kitty_sink_off = (uint32_t) ggml_nbytes(k);
-    uint32_t kitty_raw_off  = kitty_sink_off + 2u * 128u * (uint32_t) nek2 * 32u;
-    uint32_t kitty_raw_len  = 128u + ((uint32_t) KV - 32u) % 128u;
+    uint32_t kitty_raw_off  = kitty_sink_off + 2u * KITTY_CHANNELS * (uint32_t) nek2 * KITTY_SINK_TOKENS;
+    uint32_t kitty_win_len  = kitty_raw_len((uint32_t) KV);
     if (kitty_k) {
-        GGML_ASSERT(ggml_kitty_get_regions(k, &kitty_sink_off, &kitty_raw_off, &kitty_raw_len) &&
+        struct ggml_kitty_regions regions;
+        GGML_ASSERT(ggml_kitty_get_regions(k, &regions) &&
                     "Kitty K tensor is missing its region offsets");
+        kitty_sink_off = regions.sink_off;
+        kitty_raw_off  = regions.raw_off;
+        kitty_win_len  = regions.raw_len;
     }
 
     const vk_flash_attn_push_constants pc = { N, KV,
@@ -10108,7 +10153,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                               q_stride, (uint32_t)nbq2, (uint32_t)nbq3,
                                               kitty_k ? kitty_sink_off : k_stride,
                                               kitty_k ? kitty_raw_off  : (uint32_t)nbk2_eff,
-                                              kitty_k ? kitty_raw_len  : (uint32_t)nbk3_eff,
+                                              kitty_k ? kitty_win_len  : (uint32_t)nbk3_eff,
                                               v_stride, nbv2_eff, nbv3_eff,
                                               scale, max_bias, logit_softcap,
                                               mask_n_head_log2, m0, m1,
@@ -11044,9 +11089,14 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         }
         return nullptr;
     case GGML_OP_KITTY_PACK:
-        return ctx->device->pipeline_kitty_pack;
-    case GGML_OP_KITTY_V_PACK:
-        return ctx->device->pipeline_kitty_v_pack;
+        // one cache-store op; the destination type selects the K or V encoder
+        if (dst->type == GGML_TYPE_KITTY) {
+            return ctx->device->pipeline_kitty_pack;
+        }
+        if (dst->type == GGML_TYPE_KITTY_V) {
+            return ctx->device->pipeline_kitty_v_pack;
+        }
+        return nullptr;
     case GGML_OP_LIGHTNING_INDEXER:
         // only the k type selects a pipeline, the other types are fixed by ggml_lightning_indexer()
         if (ggml_vk_lightning_indexer_k_type_supported(src1->type)) {
@@ -12215,17 +12265,14 @@ void ggml_vk_kitty_pack(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
-    int32_t first_token = 0, first_page = 0, n_pages = 0, boost = 0;
-    memcpy(&first_token, dst->op_params,                    sizeof(int32_t));
-    memcpy(&first_page,  (const char *) dst->op_params + 4,  sizeof(int32_t));
-    memcpy(&n_pages,     (const char *) dst->op_params + 8,  sizeof(int32_t));
-    memcpy(&boost,       (const char *) dst->op_params + 12, sizeof(int32_t));
+    int32_t first_token = 0, first_page = 0, n_pages = 0;
+    memcpy(&first_token, dst->op_params,                   sizeof(int32_t));
+    memcpy(&first_page,  (const char *) dst->op_params + 4, sizeof(int32_t));
+    memcpy(&n_pages,     (const char *) dst->op_params + 8, sizeof(int32_t));
 
-    GGML_ASSERT(boost == 16);
     GGML_ASSERT(ggml_is_contiguous(stage));
 
     const vk_op_kitty_pack_push_constants pc = {
-        (uint32_t) boost,
         (uint32_t) stage->ne[1],
         (uint32_t) first_token,
         (uint32_t) first_page,
@@ -14937,12 +14984,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_KITTY_PACK:
-        ggml_vk_kitty_pack(ctx, compute_ctx, node);
-
-        break;
-
-    case GGML_OP_KITTY_V_PACK:
-        ggml_vk_kitty_v_pack(ctx, compute_ctx, node);
+        if (node->type == GGML_TYPE_KITTY_V) {
+            ggml_vk_kitty_v_pack(ctx, compute_ctx, node);
+        } else {
+            ggml_vk_kitty_pack(ctx, compute_ctx, node);
+        }
 
         break;
     case GGML_OP_LIGHTNING_INDEXER:
@@ -17718,38 +17764,29 @@ static ggml_backend_t ggml_backend_vk_device_init(ggml_backend_dev_t dev, const 
 
 static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     if (!ggml_op_is_empty(op->op)) {
-        bool kitty_involved = op->type == GGML_TYPE_KITTY || op->type == GGML_TYPE_KITTY_V;
+        bool kitty_involved = ggml_type_is_cache_only(op->type);
         for (int i = 0; i < GGML_MAX_SRC && !kitty_involved; ++i) {
-            if (op->src[i] && (op->src[i]->type == GGML_TYPE_KITTY ||
-                               op->src[i]->type == GGML_TYPE_KITTY_V)) kitty_involved = true;
+            if (op->src[i] && ggml_type_is_cache_only(op->src[i]->type)) kitty_involved = true;
         }
         if (kitty_involved) {
             // GGML_TYPE_KITTY is page-major, FA-only storage. Nothing else may
-            // consume it: the type has nb0 == nb1 == 41 and is not a block
-            // format, so any generic op would read garbage.
-            //   - flash attention is allowed with Kitty K and a stock V
-            //   - the Kitty pack/expand ops operate on it by definition
-            //   - everything else is refused
-            const bool is_fa = op->op == GGML_OP_FLASH_ATTN_EXT;
-            const bool is_pack = op->op == GGML_OP_KITTY_PACK;
-            const bool is_vpack = op->op == GGML_OP_KITTY_V_PACK;
-            if (!is_fa && !is_pack && !is_vpack) {
+            // consume it: one element is a whole 5248 B page of packed tokens,
+            // which no element-wise op can address, so any generic op would
+            // read garbage.
+            const bool is_fa          = op->op == GGML_OP_FLASH_ATTN_EXT;
+            const bool is_store       = op->op == GGML_OP_KITTY_PACK;
+            if (!is_fa && !is_store) {
                 return false;
             }
-            if (is_pack) {
+            if (is_store) {
+                // the destination type selects the encoder, so it has to match
+                // the cache tensor the op writes into
                 const ggml_tensor * stage = op->src[0];
-                const ggml_tensor * pages = op->src[1];
-                if (!stage || !pages) return false;
+                const ggml_tensor * cache = op->src[1];
+                if (!stage || !cache) return false;
                 if (stage->type != GGML_TYPE_F16) return false;
-                if (pages->type != GGML_TYPE_KITTY) return false;
-                if (!ggml_is_contiguous(stage)) return false;
-            }
-            if (is_vpack) {
-                const ggml_tensor * stage = op->src[0];
-                const ggml_tensor * v     = op->src[1];
-                if (!stage || !v) return false;
-                if (stage->type != GGML_TYPE_F16) return false;
-                if (v->type != GGML_TYPE_KITTY_V) return false;
+                if (!ggml_type_is_cache_only(cache->type)) return false;
+                if (cache->type != op->type) return false;
                 if (!ggml_is_contiguous(stage)) return false;
             }
             if (is_fa) {
@@ -18006,6 +18043,16 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                                            op->src[i]->type == GGML_TYPE_KITTY_V)) return false;
                     }
                 } else if (!fa_kv_ok(op->src[1]->type) || !fa_kv_ok(op->src[2]->type)) {
+                    return false;
+                }
+                // Refuse a type with no accessor on any path this device can run,
+                // so the backend does not accept the op and demote it while encoding.
+                auto fa_type_has_path = [&](ggml_type t) {
+                    const vk_fa_type_support s = ggml_vk_fa_type_support(t);
+                    return s.scalar || (device->coopmat2 && s.cm2) ||
+                           (device->coopmat1_fa_support && s.cm1);
+                };
+                if (!fa_type_has_path(op->src[1]->type) || !fa_type_has_path(op->src[2]->type)) {
                     return false;
                 }
                 if ((op->src[1]->type == GGML_TYPE_BF16) != (op->src[2]->type == GGML_TYPE_BF16)) {
@@ -18350,23 +18397,14 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_KITTY_PACK:
             {
                 // Writes into the cache's Kitty tensor; the guard above already
-                // refused every other Kitty-touching op.
+                // refused every other Kitty-touching op. The destination type
+                // selects the K or the V encoder, so it must equal the cache type.
                 const ggml_tensor * stage = op->src[0];
-                const ggml_tensor * pages = op->src[1];
-                if (!stage || !pages) return false;
+                const ggml_tensor * cache = op->src[1];
+                if (!stage || !cache) return false;
                 if (stage->type != GGML_TYPE_F16) return false;
-                if (pages->type != GGML_TYPE_KITTY) return false;
-                if (!ggml_is_contiguous(stage)) return false;
-                return true;
-            }
-        case GGML_OP_KITTY_V_PACK:
-            {
-                // Same contract for the per-token V blocks.
-                const ggml_tensor * stage = op->src[0];
-                const ggml_tensor * v     = op->src[1];
-                if (!stage || !v) return false;
-                if (stage->type != GGML_TYPE_F16) return false;
-                if (v->type != GGML_TYPE_KITTY_V) return false;
+                if (!ggml_type_is_cache_only(cache->type)) return false;
+                if (cache->type != op->type) return false;
                 if (!ggml_is_contiguous(stage)) return false;
                 return true;
             }

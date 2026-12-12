@@ -15,7 +15,7 @@
 //
 // Byte-identical to kitty::encode_values in the CPU format core.
 
-layout(local_size_x = 128) in;
+layout(local_size_x = KITTY_CHANNELS) in;
 layout(binding = 0) readonly buffer Input { uint input_data[]; };
 layout(binding = 1) writeonly buffer Vblock { uint v_data[]; };
 layout(push_constant) uniform Params {
@@ -24,10 +24,10 @@ layout(push_constant) uniform Params {
     uint n_heads;
 } p;
 
-shared float xs[128];
-shared uint  qs[128];
-shared float los[128];
-shared float his[128];
+shared float xs[KITTY_CHANNELS];
+shared uint  qs[KITTY_CHANNELS];
+shared float los[KITTY_CHANNELS];
+shared float his[KITTY_CHANNELS];
 
 uint half_rte(float x) {
     uint bits = floatBitsToUint(x);
@@ -49,7 +49,7 @@ uint half_rte(float x) {
 
 float get_input(uint c) {
     // stage rows are this ubatch's own output: row 0 is its first token
-    const uint idx = c + gl_WorkGroupID.x * 128u + gl_WorkGroupID.y * p.n_stage * 128u;
+    const uint idx = c + gl_WorkGroupID.x * KITTY_CHANNELS + gl_WorkGroupID.y * p.n_stage * KITTY_CHANNELS;
     // the flat index is even only when c is even, because the row stride (128)
     // and the head stride (n_stage*128) are both even
     vec2 v = unpackHalf2x16(input_data[idx / 2u]);
@@ -59,7 +59,7 @@ float get_input(uint c) {
 void main() {
     uint c = gl_LocalInvocationIndex;
     uint h = gl_WorkGroupID.y;
-    uint base = ((p.first_pos + gl_WorkGroupID.x) * p.n_heads + h) * 9u;
+    uint base = ((p.first_pos + gl_WorkGroupID.x) * p.n_heads + h) * KITTY_V_WORDS;
 
     float x = get_input(c);
     xs[c] = x;
@@ -69,7 +69,7 @@ void main() {
 
     float lo = los[0];
     float hi = his[0];
-    for (uint i = 1u; i < 128u; ++i) {
+    for (uint i = 1u; i < KITTY_CHANNELS; ++i) {
         lo = min(lo, los[i]);
         hi = max(hi, his[i]);
     }
@@ -99,6 +99,6 @@ void main() {
         v_data[base + c / 16u] = word;
     }
     if (c == 0u) {
-        v_data[base + 8u] = sb | (zb << 16u);
+        v_data[base + KITTY_V_WORDS - 1u] = sb | (zb << 16u);
     }
 }

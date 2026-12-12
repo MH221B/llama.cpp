@@ -17,6 +17,8 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#include "../ggml/src/ggml-kitty/kitty_layout.h"
+
 #include <cassert>
 #include <cmath>
 #include <algorithm>
@@ -3233,17 +3235,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
 
-    // A permute node does not inherit op_params, so Kitty's region offsets must
-    // be re-attached to the permuted K - that is the tensor the backend reads.
+    // The raw window covers the last one or two 128-token groups; the accessor
+    // tests pos + raw_len >= KV, so raw_len must match it. The permute carried
+    // the descriptor, so only raw_len is refreshed, on the tensor the backend reads.
     if (k->type == GGML_TYPE_KITTY) {
-        // The raw window is a function of the cached token count: it always
-        // covers the last one or two 128-token groups, which is the boundary the
-        // accessor tests as pos + raw_len >= KV.
-        uint32_t sink_off = 0;
-        uint32_t raw_off  = 0;
-        uint32_t raw_len  = 0;
+        struct ggml_kitty_regions regions;
 
-        if (!ggml_kitty_get_regions(k_unpermuted, &sink_off, &raw_off, &raw_len)) {
+        if (!ggml_kitty_get_regions(k, &regions)) {
             // A no_alloc cache is only used to size the graph; nothing executes.
             GGML_ASSERT(k_unpermuted->data == nullptr && "Kitty K view is missing region offsets");
         } else {
@@ -3262,14 +3260,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             }
             used = std::min(used, n_kv_kitty);
 
-            const uint32_t raw_used = used <= 32 ? 0 :
-                                      used < 288 ? used - 32 :
-                                      128 + ((used - 32) % 128);
+            const uint32_t raw_used = kitty_raw_len(used);
 
-            raw_len = raw_used + (n_kv_kitty - used);
+            regions.raw_len = raw_used + (n_kv_kitty - used);
 
-            ggml_kitty_set_regions(k_unpermuted, sink_off, raw_off, raw_len);
-            ggml_kitty_copy_regions(k, k_unpermuted);
+            ggml_kitty_set_regions(k, &regions);
         }
     }
 

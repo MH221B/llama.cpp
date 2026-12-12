@@ -236,12 +236,17 @@ if (Vulkan_FOUND)
               CONFIGURE_DEPENDS "${_ggml_vk_input_dir}/*.cpp"
                                 "${_ggml_vk_input_dir}/*.h")
 
+    # The generator reads the Kitty layout header for the -D values it passes to
+    # the shaders, so that header is a dependency of shader generation too.
+    set(_ggml_vk_kitty_layout "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-kitty/kitty_layout.h")
+
     add_custom_command(
         OUTPUT ${_ggml_vk_header}
         COMMAND ${_ggml_vk_genshaders_cmd}
             --output-dir ${_ggml_vk_output_dir}
             --target-hpp ${_ggml_vk_header}
         DEPENDS ${_ggml_vk_shaders_gen_sources}
+                ${_ggml_vk_kitty_layout}
                 vulkan-shaders-gen
         COMMENT "Generate vulkan shaders header"
     )
@@ -262,6 +267,7 @@ if (Vulkan_FOUND)
                 --target-cpp ${_ggml_vk_target_cpp}
             DEPENDS ${file_full}
                     ${_ggml_vk_shaders_gen_sources}
+                    ${_ggml_vk_kitty_layout}
                     vulkan-shaders-gen
             COMMENT "Generate vulkan shaders for ${file}"
         )

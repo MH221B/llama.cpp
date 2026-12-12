@@ -1,15 +1,22 @@
 # Kitty on Vulkan — completion plan
 
-> Fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). The Kitty work is a
-> single commit on the `kitty` branch, based on upstream `2ed8d0971`. To move to a newer
+> Fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). The Kitty work is on the
+> `kitty` branch, based on upstream `2ed8d0971`. To move to a newer
 > upstream: `git fetch upstream master && git rebase upstream/master`.
 
-Base: upstream llama.cpp `2ed8d0971`. The Kitty changes are the single commit on this branch.
-Layout: CPU core in `kitty/`, Vulkan implementation in `ggml/src/ggml-vulkan/`, tests in `tools/kitty-*`.
+Base: upstream llama.cpp `2ed8d0971`. The Kitty changes sit on top of this base.
+Layout: CPU core in `kitty/`, Vulkan implementation in `ggml/src/ggml-vulkan/`, the shared layout in
+`ggml/src/ggml-kitty/kitty_layout.h`, tests in `tools/kitty-*`.
 Test model: `models/Nanbeige4.3-3B-Q4_K_M.gguf` — 44 layers, 8 KV heads, 48 Q heads, head dim 128.
 Build: `cmake --build build-loopcd --target llama-perplexity llama-cli -j 12`.
-Baseline command:
-`llama-perplexity -m <model> -f PLAN.md -c <C> -b <U> -ub <U> --chunks 1 -ctk <T> -ctv f16 -fa on -ngl 99`
+Baseline command (run from the project root):
+`llama-perplexity -m <model> -f logs/ppl-corpus-kitty-2026-12-12.md -c <C> -b <U> -ub <U> --chunks 1 -ctk <T> -ctv f16 -fa on -ngl 99`
+
+Perplexity is corpus-dependent, so every PPL number below is tied to the pinned file:
+`corpus: logs/ppl-corpus-kitty-2026-12-12.md (30490 bytes, sha256 BF1763BF...)`.
+For scale, the pinned `-c 512 -b 512 -ub 512 --chunks 8 -ctk kitty -ctv kitty` run gives
+16.4485 +/- 1.24686 on it, while a later `PLAN.md` gives 18.1576 +/- 1.38940. That is a corpus
+difference, not a model or code regression.
 
 ## Objective
 
@@ -29,26 +36,11 @@ Baseline command:
    (Vulkan buffer 3434.75 MiB), a 2.46× reduction. See the table below.
 6. ✅ Diagnostics removed and tree rebuilt; all test harnesses still pass.
 
-## Root cause of the ubatch-size failure (blocking)
+## Root cause of the ubatch-size failure (closed)
 
-Facts established:
-
-- c=256 (capacity 256): `KV` is always 256 and the raw window always starts at 32, so **no packed
-  page is read**; failures are sink+ring only. Fails at ub = 31/32/40, passes at 33/48/56/63/64.
-- Dispatch parameters are identical across those runs (`path=0 br=8 bc=32 split_k=1 split_kv=256`).
-- The FA accessor is bit-exact against a double-precision oracle with 8 KV heads at N=1/32/64,
-  KV=256/288/416/512, used=32..512, including the packed-page branch and the carry+stage assembly.
-- f16/q5_1 use the **row-list** FA path (`get_n_kv_rows() != 0`); kitty forces rows off and uses the
-  capacity-wide mask path. The baseline is therefore a different shader, not just a different K.
-
-Open questions to close, in order:
-
-- [ ] Q1: does disabling the group pack change c=256/ub=32? (pack corrupting memory, or not)
-- [ ] Q2: does an f16 cache with `get_n_kv_rows()` forced to 0 reproduce 367? (mask path vs kitty)
-- [ ] Q3: element-wise compare kitty sink/ring against an f16 cache for the same positions.
-
-Q2 is the decisive one: if f16 with rows off also fails, kitty is innocent and the fix is to give
-kitty rows; if it passes, the store path is wrong and Q3 localises it.
+The K write was not a graph ancestor of the attention node that reads the same buffer, so the
+scheduler was free to run the attention first. Q1-Q3 were closed by T1 below; the open-questions
+list is kept in the commit history, not here.
 
 ## Long-term tasks
 
@@ -67,12 +59,13 @@ The K write is not a graph ancestor of the attention node that reads the same bu
 scheduler was free to run attention first. With a 32-token ubatch the FA node sat at index 27 and
 the sink write at 37, i.e. **ubatch 0 attended to a zeroed sink**. Node order cannot be relied on.
 
-Fix: `cpy_k_expand` returns/records its last region write per layer, and `build_attn` makes the
-attention mask depend on it (`ggml_sub(v, v)` of one written element, repeated and added to the
-mask: an exact zero). The write is now an ancestor of FLASH_ATTN_EXT, so ordering is enforced by
-the graph, not by DFS order. The recorded pointer is cleared in `llama_memory_context_i::prepare_graph()`
-before every build, because the ggml context is recycled from the same memory buffer and a stale
-pointer aliases a live tensor.
+Fix: `cpy_k_expand` records every region write of the build per layer, and `build_attn` makes the
+attention mask depend on each one through `kitty_mask_dep` (`ggml_sub(v, v)` of one written element,
+repeated and added to the mask: an exact zero). The packed pages need no mask edge, because attention
+takes K from the last pack node of the build, which has every earlier pack as an ancestor. The writes
+are now ancestors of FLASH_ATTN_EXT, so ordering is enforced by the graph, not by DFS order. The
+recorded pointers are cleared in `llama_memory_context_i::prepare_graph()` before every build, because
+the ggml context is recycled from the same memory buffer and a stale pointer aliases a live tensor.
 
 Result (kitty vs f16): 64/32 22.63/22.81, 64/64 22.56/22.15, 128/32 7.87/7.86, 128/128 7.81/7.77,
 128/1 7.88/7.85, 256/1 43.05/43.03, 256/64 43.84/43.23, 256/256 43.84/43.23, 512/32 18.79/19.59,
@@ -113,12 +106,13 @@ the V tensor's own buffer from 0.
   `BLOCK_SIZE_V = 128`, `v_stride = nb1/type_size = n_head_kv`, `a_offset = head`, so
   `ib = pos*n_head_kv + head` and `iqs` is the channel index.
 - Fused accessor `FA_DEQUANT4_KITTY_V(BUF)` in `flash_attn_dequant.glsl` (V branch of
-  `dequantize4`), buffer `V_PACKED_KITTY_V { uint data[]; }` (9 words per block).
+  `dequantize4_ctx`, whose Kitty fields are explicit parameters so `lightning_indexer.comp` can
+  include the same file), buffer `V_PACKED_KITTY_V { uint data[]; }` (9 words per block).
 - Store path: `ggml_kitty_v_pack(ctx, stage, v, first_pos, n_pos)` — stage is F16
   `[128, n_stage, H]` contiguous, one workgroup per (position, head) computes the row min/max,
   then the affine 2-bit codes. Vulkan shader `kitty_v_pack.comp`; the CPU oracle is
   `kitty::encode_values`, so the byte-identical test compares the shader against it.
-- `cpy_v` override in `llama_kv_cache_kitty` stages V position-major and emits the pack.
+- `cpy_v_expand` override in `llama_kv_cache_kitty` stages V position-major and emits the pack.
 - Acceptance: byte-identical CPU/Vulkan pack test, FA-vs-oracle with the same mutation proofs as K,
   then `-ctv kitty` PPL within 10 % of the K-only variant at c=256/ub=256 and c=512/ub=512.
 
@@ -186,9 +180,9 @@ tokens decoded past the store window, clean `context full and context shift is d
 
 The static build (`BUILD_SHARED_LIBS=OFF`, matching the production engine) was copied into
 `engine/vulkan-loopcd/`: `llama-server.exe`, `llama-perplexity.exe`, `llama-completion.exe`.
-SHA-256 of the deployed server equals `build-loopcd/bin/llama-server.exe`. The pre-kitty binaries
-are kept in `engine/vulkan-loopcd.backup-20261211/`. `engine/vulkan` (the omega=0 engine) was left
-untouched.
+`build-loopcd/bin/` has been rebuilt since that copy, so the deployed server's SHA-256 no longer
+matches it; redeploy if the two must be identical. The pre-kitty binaries are kept in
+`engine/vulkan-loopcd.backup-20261211/`. `engine/vulkan` (the omega=0 engine) was left untouched.
 
 `serve.ps1` `nanbeige` profile now uses `KvTypeK = KvTypeV = "kitty"`. The running server is 128K
 ctx, LoopCD hidden omega=0.2 ref=42, draft on, with `-ctk kitty -ctv kitty` in its command line;
@@ -200,18 +194,22 @@ init with an explicit error.
 
 ## Shareable tree
 
-A self-contained copy lives in `kitty-vulkan/` inside this project: `llamacpp/` (source),
-`kitty-core/` (CPU oracle), `kitty-vulkan.patch` (diff against upstream `2ed8d0971`), `README.md`,
-`build.ps1`, and a copy of this plan. Verified from that folder: CMake configures, the standalone
-`tools/kitty-vk` targets build, the full `kitty-v-pack-test` builds, and its `gpu` run reports
-`PASSED (0 failures)`. The patch also passes `git apply --check` on a clean `2ed8d0971` worktree.
+A shareable bundle lives in `kitty-vulkan/` inside this project: `kitty-core/` (CPU oracle),
+`kitty-vulkan.patch` (diff against upstream `2ed8d0971`), `README.md`, `build.ps1`, and a copy of the
+plan. It carries no llama.cpp source; `build.ps1` builds the sibling `llamacpp/` checkout, or any tree
+you pass with `-Source`. Verified from that folder: CMake configures, the full `kitty-v-pack-test`
+builds, and its `gpu` run reports `PASSED (0 failures)`. The patch also passes `git apply --check` on a
+clean `2ed8d0971` worktree, but it is a pre-refactor snapshot and does not reproduce the current tree.
+`build.ps1` builds the five original kitty targets; `kitty-attn-order-test` and
+`kitty-region-propagate-test` are not in its target list.
 
 ## Invariants that must not regress
 
 - Sink rows `[p0, min(p1,32))` are written per ubatch; ring `[max(raw_begin,p0), p1)` with
-  `raw_begin = p1 - raw_len_for(p1)`; a group packs when its last token arrives, and is packed
+  `raw_begin = p1 - kitty_raw_len(p1)`; a group packs when its last token arrives, and is packed
   again only after `seq_rm` rewinds it (speculative rollback).
-- `raw_len_for(kv) = 0 (kv<=32) | kv-32 (kv<288) | 128+((kv-32)%128)`.
+- `kitty_raw_len(kv) = 0 (kv<=32) | kv-32 (kv<288) | 128+((kv-32)%128)`, defined once in
+  `ggml/src/ggml-kitty/kitty_layout.h`.
 - Pushed `raw_len = raw_used(used) + (KV - used)` so `KV - raw_len` is the window start.
 - Positions come from `ubatch.pos[]`; the all-zero sizing ubatch is skipped.
 - No graph reuse for kitty caches.

@@ -809,7 +809,6 @@ struct vk_op_lightning_indexer_push_constants {
 static_assert(sizeof(vk_op_lightning_indexer_push_constants) <= 128);
 
 struct vk_op_kitty_pack_push_constants {
-    uint32_t boost;
     uint32_t n_stage;
     uint32_t first_token;
     uint32_t first_page;

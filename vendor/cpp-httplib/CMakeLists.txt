@@ -22,6 +22,11 @@ target_link_libraries(${TARGET} PRIVATE Threads::Threads)
 
 if (WIN32 AND NOT MSVC)
     target_link_libraries(${TARGET} PUBLIC ws2_32)
+    # MinGW hides CreateFile2 and CREATEFILE2_EXTENDED_PARAMETERS unless the
+    # targeted Windows version is at least 8; httplib.cpp uses both.
+    # httplib.h rejects any _WIN32_WINNT below Windows 10, and it is included
+    # from common/ too, so the define has to travel with the library.
+    target_compile_definitions(${TARGET} PUBLIC _WIN32_WINNT=0x0A00)
 endif()
 
 target_compile_features(${TARGET} PRIVATE cxx_std_17)

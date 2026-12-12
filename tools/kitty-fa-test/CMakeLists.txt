@@ -20,7 +20,6 @@ foreach(tgt kitty-fa-test kitty-pack-test kitty-v-pack-test)
         "${LLAMA_KITTY_DIR}/kitty_dequant.cpp"
         "${LLAMA_KITTY_DIR}/kitty_page.cpp"
         "${LLAMA_KITTY_DIR}/kitty_value.cpp"
-        "${LLAMA_KITTY_DIR}/kitty_regions.cpp"
         "${LLAMA_KITTY_DIR}/kitty_ref_attn.cpp")
 
     target_include_directories(${tgt} PRIVATE

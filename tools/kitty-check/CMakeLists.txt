@@ -19,7 +19,6 @@ target_sources(kitty-check PRIVATE
     "${LLAMA_KITTY_DIR}/kitty_dequant.cpp"
     "${LLAMA_KITTY_DIR}/kitty_page.cpp"
     "${LLAMA_KITTY_DIR}/kitty_value.cpp"
-    "${LLAMA_KITTY_DIR}/kitty_regions.cpp"
     "${LLAMA_KITTY_DIR}/kitty_ref_attn.cpp")
 
 target_include_directories(kitty-check PRIVATE

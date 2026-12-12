@@ -430,12 +430,14 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
-    if (op->op != GGML_OP_KITTY_PACK) {
-        if (op->type == GGML_TYPE_KITTY) {
+    // Kitty K and KITTY_V are FA-only storage: the CPU encodes Kitty K in the
+    // cache-store op only, so refuse every other use instead of aborting later.
+    if (op->op != GGML_OP_KITTY_PACK || op->type != GGML_TYPE_KITTY) {
+        if (ggml_type_is_cache_only(op->type)) {
             return false;
         }
         for (int i = 0; i < GGML_MAX_SRC; ++i) {
-            if (op->src[i] && op->src[i]->type == GGML_TYPE_KITTY) {
+            if (op->src[i] && ggml_type_is_cache_only(op->src[i]->type)) {
                 return false;
             }
         }

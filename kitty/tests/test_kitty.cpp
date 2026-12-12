@@ -1810,40 +1810,6 @@ static void test_value_constant() {
     for (float value : out) CHECK(value == 2.0f);
 }
 
-static void region_roundtrip(uint32_t capacity, uint64_t begin) {
-    kitty::Fp16Region r;
-    CHECK(r.init(128, 2, capacity) == kitty::OK);
-    CHECK(r.payload_bytes() == (size_t)128 * 2 * capacity * 2);
-    CHECK(r.set_bounds(begin, begin + capacity) == kitty::OK);
-    uint16_t input[128], output[128]{};
-    for (uint32_t c = 0; c < 128; ++c) input[c] = (uint16_t)(0x3000u + c);
-    CHECK(r.write(begin + capacity - 1, 1, input) == kitty::OK);
-    CHECK(r.read(begin + capacity - 1, 1, output) == kitty::OK);
-    for (uint32_t c = 0; c < 128; ++c) CHECK(input[c] == output[c]);
-    CHECK(r.read(begin + capacity, 1, output) == kitty::ERR_INVALID_ARG);
-    CHECK(r.read(begin + capacity - 1, 0, output) == kitty::ERR_INVALID_ARG);
-    CHECK(r.set_bounds(begin, begin + capacity + 1) == kitty::ERR_INVALID_ARG);
-}
-static void test_k_sink_storage() { region_roundtrip(32, 0); }
-static void test_v_sink_storage() { region_roundtrip(32, 0); }
-static void test_k_window_storage() { region_roundtrip(128, 161); }
-static void test_v_window_storage() { region_roundtrip(128, 161); }
-static void test_k_staging_storage() { region_roundtrip(128, 32); }
-static void test_v_staging_storage() { region_roundtrip(128, 32); }
-
-static void test_regions_golden() {
-    kitty::Params p;
-    kitty::Regions r{};
-    // 32 sinks, 128 K-page tokens, 128 V-local tokens; no V page yet.
-    CHECK(kitty::regions_after_commit(160, p, &r) == kitty::OK);
-    CHECK(r.sink_end == 32 && r.k_pages_end == 160);
-    CHECK(r.v_pages_end == 32 && r.v_local_begin == 32 && r.end == 160);
-    // At 288, K has two pages, V one page, and the last 128 stay local.
-    CHECK(kitty::regions_after_commit(288, p, &r) == kitty::OK);
-    CHECK(r.k_pages_end == 288 && r.v_pages_end == 160);
-    CHECK(r.v_local_begin == 160 && r.end == 288);
-}
-
 static void test_magnitude_golden() {
     kitty::Params p;
     p.group_tokens = 4; p.head_dim = 3; p.boost = 1;
@@ -1858,6 +1824,27 @@ static void test_magnitude_golden() {
     CHECK(b.params[2] == 0 && b.params[3] == 0x4200u);
 }
 
+static void test_boost_modes_pick_different_channel() {
+    // GOLDEN 3 has a constant channel 0 at {5,5,5} and channel 1 at {-1,0,1}.
+    // Magnitude scores channel 0 at 5 and channel 1 at 2/3, so channel 0 wins.
+    // Reconstruction error scores channel 0 at 0 and channel 1 above 0, so
+    // channel 1 wins. The Python reference implements only reconstruction error;
+    // Magnitude is the production default, so both rules are pinned here.
+    const golden::Golden g = golden::constant_mixed();
+    for (kitty::BoostSelection mode : { kitty::BoostSelection::Magnitude,
+                                        kitty::BoostSelection::ReconstructionError }) {
+        kitty::Params p = g.p;
+        p.boost_selection = mode;
+        kitty::Layout l;
+        kitty::Error e;
+        CHECK(kitty::make_layout(p, &l, &e) == kitty::OK);
+        Buf b = make_buf(l);
+        CHECK(kitty::encode_group(l, 0, g.input.data(), g.n_tokens, b.slice(), &e) == kitty::OK);
+        const uint32_t want = mode == kitty::BoostSelection::Magnitude ? 0u : 1u;
+        CHECK(b.indices.size() == 1u && b.indices[0] == want);
+    }
+}
+
 struct TestCase {
     const char* name;
     void (*fn)();
@@ -1870,14 +1857,8 @@ int main() {
         {"M1 V per-token golden", test_value_golden},
         {"M1 V independent token scales", test_value_per_token},
         {"M1 V constant token", test_value_constant},
-        {"M1 K sink FP16 storage", test_k_sink_storage},
-        {"M1 V sink FP16 storage", test_v_sink_storage},
-        {"M1 K window FP16 storage", test_k_window_storage},
-        {"M1 V window FP16 storage", test_v_window_storage},
-        {"M1 K staging FP16 storage", test_k_staging_storage},
-        {"M1 V staging FP16 storage", test_v_staging_storage},
-        {"M1 sink and local regions", test_regions_golden},
         {"M1 magnitude tie golden", test_magnitude_golden},
+        {"A2 boost modes pick different channels", test_boost_modes_pick_different_channel},
         {"A1 fp16 bit patterns, RNE, subnormal, overflow", test_fp16_bits},
         {"A1 layout sizes match the spec table", test_layout_spec_table},
         {"A1 layout with G not divisible by 16", test_layout_odd_group},

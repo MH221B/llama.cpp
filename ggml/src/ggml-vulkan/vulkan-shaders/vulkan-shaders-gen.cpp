@@ -21,6 +21,8 @@
 #include <sys/types.h>
 #include <filesystem>
 
+#include "../../ggml-kitty/kitty_layout.h"
+
 #ifdef _WIN32
     #define NOMINMAX
     #include <windows.h>
@@ -692,6 +694,23 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
     }
 }
 
+// Kitty layout, defined once in ggml-kitty/kitty_layout.h and passed to every
+// shader that reads or writes a page or a V block.
+const std::map<std::string, std::string> kitty_defs = {
+    {"KITTY_CHANNELS",     std::to_string(KITTY_CHANNELS)},
+    {"KITTY_GROUP_TOKENS", std::to_string(KITTY_GROUP_TOKENS)},
+    {"KITTY_BOOST",        std::to_string(KITTY_BOOST)},
+    {"KITTY_PAGE_WORDS",   std::to_string(KITTY_PAGE_WORDS)},
+    {"KITTY_W_SCALE",      std::to_string(KITTY_W_SCALE)},
+    {"KITTY_W_ZERO",       std::to_string(KITTY_W_ZERO)},
+    {"KITTY_W_SLOT",       std::to_string(KITTY_W_SLOT)},
+    {"KITTY_W_DENSE",      std::to_string(KITTY_W_DENSE)},
+    {"KITTY_W_SPARSE",     std::to_string(KITTY_W_SPARSE)},
+    {"KITTY_SINK_TOKENS",  std::to_string(KITTY_SINK_TOKENS)},
+    {"KITTY_RING_SLOTS",   std::to_string(KITTY_RING_SLOTS)},
+    {"KITTY_V_WORDS",      std::to_string(KITTY_V_WORDS)},
+};
+
 void process_shaders() {
     // matmul
     for (const MatMulIdType& matmul_id_type : {MatMulIdType::NONE, MatMulIdType::DEFAULT, MatMulIdType::SUBGROUP}) {
@@ -738,6 +757,7 @@ void process_shaders() {
             fa_base_dict["ACC_TYPEV4"] = fp16 && f16acc ? "f16vec4" : "vec4";
             // Compile IQ4_NL support into all FA variants so its shared LUT is available when K or V uses it.
             fa_base_dict["DATA_A_IQ4_NL"] = "1";
+            fa_base_dict = merge_maps(fa_base_dict, kitty_defs);
             if (fp16 && f16acc) {
                 fa_base_dict["ACC_TYPE_MAX"] = "float16_t(65504.0)";
             }
@@ -778,7 +798,7 @@ void process_shaders() {
         }
     }
 
-    const std::map<std::string, std::string> fa_bf16_dict = {
+    const std::map<std::string, std::string> fa_bf16_dict = merge_maps({
         {"FLOAT_TYPE",   "bfloat16_t"},
         {"FLOAT_TYPEV2", "bf16vec2"},
         {"FLOAT_TYPEV4", "bf16vec4"},
@@ -786,7 +806,7 @@ void process_shaders() {
         {"ACC_TYPEV2",   "vec2"},
         {"ACC_TYPEV4",   "vec4"},
         {"BFLOAT16",     "1"},
-    };
+    }, kitty_defs);
 
 #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     string_to_spv("flash_attn_f32_f16_bf16", "flash_attn_cm1.comp",
@@ -1156,15 +1176,14 @@ void process_shaders() {
 
     // Compile IQ4_NL support in so its shared LUT is available when K uses it.
     // K quant type is selected at runtime via the FaTypeK spec constant.
-    std::map<std::string, std::string> li_dict = {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}, {"DATA_A_IQ4_NL", "1"}};
+    std::map<std::string, std::string> li_dict = merge_maps({{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}, {"DATA_A_IQ4_NL", "1"}}, kitty_defs);
     string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict);
 
-    // Kitty packed K. No variant axes: the page ABI fixes G=D=128 and boost=16.
-    std::map<std::string, std::string> kitty_dict;
-    string_to_spv("kitty_pack", "kitty_pack.comp", kitty_dict);
+    // Kitty packed K. No variant axes: the page ABI fixes the geometry.
+    string_to_spv("kitty_pack", "kitty_pack.comp", kitty_defs);
 
-// Kitty packed V. Fixed 128-channel affine group per token, no variant axes.
-string_to_spv("kitty_v_pack", "kitty_v_pack.comp", kitty_dict);
+// Kitty packed V. Fixed one affine group per token, no variant axes.
+string_to_spv("kitty_v_pack", "kitty_v_pack.comp", kitty_defs);
 
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
 

@@ -15,7 +15,6 @@ add_library(kitty_core STATIC
   kitty_dequant.cpp
   kitty_value.cpp
   kitty_page.cpp
-  kitty_regions.cpp
   kitty_ref_attn.cpp
 )
 target_include_directories(kitty_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -43,6 +42,7 @@ endif()
 
 enable_testing()
 add_test(NAME kitty_tests COMMAND kitty_tests)
+set_tests_properties(kitty_tests PROPERTIES LABELS kitty)
 
 # Phase B: independent cross-check.  dump_cpp links kitty_core (so it inherits
 # -ffp-contract=off / -fno-fast-math through the INTERFACE options) and reads

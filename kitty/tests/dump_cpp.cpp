@@ -148,6 +148,10 @@ int main(int argc, char** argv) {
         p.group_tokens = c.G;
         p.head_dim = c.D;
         p.boost = c.K;
+        // The Python reference ranks boost channels by reconstruction error only,
+        // so the subject must use the same rule; Params defaults to magnitude.
+        // Comparing the defaults would compare two different encoders.
+        p.boost_selection = kitty::BoostSelection::ReconstructionError;
         kitty::Layout layout;
         kitty::Error err;
         kitty::Status st = kitty::make_layout(p, &layout, &err);

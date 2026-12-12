@@ -260,7 +260,7 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_KITTY   = 44, // 128 nominal token blocks form one Kitty K page
+        GGML_TYPE_KITTY   = 44, // one K page per block: 128 tokens x 128 channels, 5248 B
         GGML_TYPE_KITTY_V = 45, // per-token 2-bit V: one affine group per 128 channels
         GGML_TYPE_COUNT   = 46,
     };
@@ -418,7 +418,6 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
         GGML_OP_KITTY_PACK,
-        GGML_OP_KITTY_V_PACK,
 
         GGML_OP_UNARY,
 
@@ -612,6 +611,8 @@ extern "C" {
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
     GGML_API bool    ggml_needs_scale(enum ggml_type type);
+    // FA-only KV cache storage: a backend either encodes writes to it or refuses it.
+    GGML_API bool    ggml_type_is_cache_only(enum ggml_type type);
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);
@@ -2536,13 +2537,13 @@ extern "C" {
     // packed pages, in place, in `pages`.
     //
     //   stage:  [128, n_stage, n_heads] F16, token rows contiguous
-    //   pages:  [128, n_pages_total, n_heads] GGML_TYPE_KITTY, 5248 B per
-    //           (page, head), channel-major quantisation across 128 tokens
+    //   pages:  [128*128, n_pages_total, n_heads] GGML_TYPE_KITTY, one block
+    //           per (page, head); a block is 5248 B, channel-major
+    //           quantisation across 128 tokens
     //
     // For every head h and page p in [first_page, first_page + n_pages), the
     // stage rows [first_token + (p - first_page)*128, +128) of head h are
-    // encoded into page (p, h). `boost` is the number of per-channel 4-bit
-    // slots (12.5% of 128 channels = 16 for standard Kitty).
+    // encoded into page (p, h).
     //
     // The result aliases `pages`; the op is a write into the cache tensor.
     GGML_API struct ggml_tensor * ggml_kitty_pack(
@@ -2551,11 +2552,11 @@ extern "C" {
             struct ggml_tensor  * pages,
             int32_t               first_token,
             int32_t               first_page,
-            int32_t               n_pages,
-            int32_t               boost);
+            int32_t               n_pages);
 
     // Kitty packed V: encodes `n_pos` tokens of every head into 2-bit affine
-    // rows, in place, in `v`.
+    // rows, in place, in `v`. Same cache-store op as ggml_kitty_pack; the
+    // destination tensor type selects the encoder.
     //
     //   stage: [128, n_stage, n_heads] F16, token rows contiguous
     //   v:     [128*n_heads, kv_size, n_stream] GGML_TYPE_KITTY_V
@@ -2571,22 +2572,20 @@ extern "C" {
             int32_t               first_pos,
             int32_t               n_pos);
 
-    // Region offsets for a Kitty K tensor.
-    //
-    // The sink and raw ring live after the packed pages in the same backend
-    // buffer, so they are outside `ggml_nbytes(k)`. Deriving sink_off from
-    // nbytes is only correct when the tensor's ne[1] equals the cache capacity,
-    // which is false for the KV view handed to flash attention. Attach them
-    // explicitly instead.
-    //
-    // Views do not inherit op_params, so this must be called on the exact
-    // tensor the backend will read.
-    GGML_API void ggml_kitty_set_regions(struct ggml_tensor * k, uint32_t sink_off, uint32_t raw_off, uint32_t raw_len);
-    GGML_API bool ggml_kitty_get_regions(const struct ggml_tensor * k, uint32_t * sink_off, uint32_t * raw_off, uint32_t * raw_len);
-    // Copy region metadata from src to dst. Attention receives a permuted K, and
-    // views and permutations do not inherit op_params, so the metadata has to be
-    // re-attached to the exact tensor the backend reads.
-    GGML_API void ggml_kitty_copy_regions(struct ggml_tensor * dst, const struct ggml_tensor * src);
+    // Kitty K region offsets, in bytes from the tensor's data, to the F16 sink
+    // block, the F16 raw ring and the raw window length. All are outside
+    // `ggml_nbytes(k)`; `valid` marks a set descriptor, not {0,0,0}.
+    struct ggml_kitty_regions {
+        uint32_t sink_off;
+        uint32_t raw_off;
+        uint32_t raw_len;
+        bool     valid;
+    };
+
+    // A view, reshape or permute of a Kitty tensor over the same buffer
+    // inherits the descriptor; one that moves the buffer base drops it.
+    GGML_API void ggml_kitty_set_regions(struct ggml_tensor * k, const struct ggml_kitty_regions * regions);
+    GGML_API bool ggml_kitty_get_regions(const struct ggml_tensor * k, struct ggml_kitty_regions * regions);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)

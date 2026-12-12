@@ -5,6 +5,8 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include "../ggml/src/ggml-kitty/kitty_layout.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -17,6 +19,41 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+// One cell's row stride in a K stream tensor. A Kitty block is a whole page, so
+// its stream carries the stride the cache allocated instead of a type-table row.
+static size_t kv_stream_row_size(const ggml_tensor * t, int64_t n_embd) {
+    return t->type == GGML_TYPE_KITTY ? t->nb[1] : ggml_row_size(t->type, n_embd);
+}
+
+// The Kitty sink and raw ring are found by pointer difference inside the K buffer.
+// k and k_pages alias that base, so both carry the descriptor and views inherit it.
+// Returns false when the layer has no allocated K storage (a no_alloc cache).
+static bool kitty_set_layer_regions(ggml_tensor * k, ggml_tensor * k_pages,
+        ggml_tensor * k_sink, ggml_tensor * k_raw) {
+    if (!k || !k_pages || !k->data || !k_sink || !k_sink->data || !k_raw || !k_raw->data) {
+        return false;
+    }
+
+    const intptr_t base = (intptr_t) k->data;
+    const intptr_t sink = (intptr_t) k_sink->data;
+    const intptr_t raw  = (intptr_t) k_raw->data;
+
+    GGML_ASSERT(sink > base && raw > sink);
+    GGML_ASSERT((sink - base) % 4 == 0 && (raw - base) % 4 == 0);
+
+    struct ggml_kitty_regions regions = {};
+    regions.sink_off = (uint32_t) (sink - base);
+    regions.raw_off  = (uint32_t) (raw - base);
+    // raw_len is a function of the cached token count and is refreshed at
+    // graph-build time; 0 is a placeholder the builder overwrites.
+    regions.raw_len  = 0;
+    regions.valid    = true;
+
+    ggml_kitty_set_regions(k, &regions);
+    ggml_kitty_set_regions(k_pages, &regions);
+    return true;
+}
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -238,13 +275,10 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        // Kitty K is page-major: one page is 5248 B covering one head and 128
-        // consecutive tokens, and flash attention addresses page (p, h) at
-        // (p*n_heads + h)*5248. The pack op and the accessor both address the
-        // buffer absolutely in that order, so the declared shape is only
-        // [128, 128*n_pages, n_heads] to satisfy their invariants; `k` is a view
-        // with the shape the rest of the cache expects (ne[0] = 128*n_heads,
-        // ne[1] = kv_size) and its strides are never read.
+        // Kitty K is page-major: one page is KITTY_PAGE_BYTES for one head and
+        // KITTY_GROUP_TOKENS tokens, at (p*n_heads + h)*KITTY_PAGE_BYTES. The
+        // block is one page, so ne[1] counts pages and nb[1] is the page stride.
+        // `k` is the per-token view other cache code expects; FA ignores its strides.
         ggml_tensor * k_pages = nullptr;
         ggml_tensor * k_sink  = nullptr;
         ggml_tensor * k_raw   = nullptr;
@@ -252,15 +286,15 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_tensor * k = nullptr;
         if (has_k && type_k == GGML_TYPE_KITTY) {
-            const uint32_t n_head_kv = n_embd_k_gqa/128;
+            const uint32_t n_head_kv = n_embd_k_gqa/KITTY_CHANNELS;
             // ceil, not floor: `k` below is a view sized ne[1] = kv_size rows, and
             // ggml asserts a view stays inside its source.
-            const uint32_t n_pages   = std::max(1u, (kv_size + 127)/128);
+            const uint32_t n_pages   = std::max(1u, (kv_size + KITTY_GROUP_TOKENS - 1)/KITTY_GROUP_TOKENS);
 
-            k_pages = ggml_new_tensor_3d(ctx, type_k, 128, (int64_t) n_pages*128, n_head_kv);
+            k_pages = ggml_new_tensor_3d(ctx, type_k, KITTY_GROUP_TOKENS*KITTY_CHANNELS, n_pages, n_head_kv);
             k = ggml_view_3d(ctx, k_pages, n_embd_k_gqa, kv_size, n_stream,
-                    ggml_row_size(type_k, 128)*n_head_kv,
-                    ggml_row_size(type_k, 128)*n_head_kv*kv_size, 0);
+                    size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS)*n_head_kv,
+                    size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS)*n_head_kv*kv_size, 0);
 
             // Sinks (32 positions) and the raw ring (256 positions) are F16 and
             // live in the same backend buffer: flash attention addresses them as
@@ -346,24 +380,12 @@ llama_kv_cache::llama_kv_cache(
             if (!layer.k || !layer.k_pages) {
                 continue;
             }
-            if (!layer.k->data || !layer.k_sink->data || !layer.k_raw->data) {
+            if (!kitty_set_layer_regions(layer.k, layer.k_pages, layer.k_sink, layer.k_raw)) {
                 // no_alloc buffer (the memory-fitting pass constructs the cache
                 // without backing memory): regions are set on the real cache.
                 n_skipped++;
                 continue;
             }
-
-            const intptr_t base = (intptr_t) layer.k->data;
-            const intptr_t sink = (intptr_t) layer.k_sink->data;
-            const intptr_t raw  = (intptr_t) layer.k_raw->data;
-
-            GGML_ASSERT(sink > base && raw > sink);
-            GGML_ASSERT((sink - base) % 4 == 0 && (raw - base) % 4 == 0);
-
-            // raw_len is a function of the cached token count and is refreshed
-            // at graph-build time; 0 is a valid placeholder that the builder
-            // overwrites before flash attention reads it.
-            ggml_kitty_set_regions(layer.k, (uint32_t) (sink - base), (uint32_t) (raw - base), 0);
             n_region_layers++;
         }
 
@@ -1394,6 +1416,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::get_k_storage_attn(ggml_context * ctx, int32_t il) const {
+    GGML_UNUSED(ctx);
+
+    return get_k_storage(il);
+}
+
 ggml_tensor * llama_kv_cache::get_k_pages(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
@@ -1447,24 +1475,12 @@ bool llama_kv_cache::ensure_kitty_regions(int32_t ikv) const {
         return false;
     }
 
-    uint32_t so = 0, ro = 0, rl = 0;
-    if (ggml_kitty_get_regions(layer.k, &so, &ro, &rl)) {
+    struct ggml_kitty_regions regions;
+    if (ggml_kitty_get_regions(layer.k, &regions)) {
         return true;
     }
 
-    if (!layer.k->data || !layer.k_sink || !layer.k_sink->data || !layer.k_raw || !layer.k_raw->data) {
-        return false;
-    }
-
-    const intptr_t base = (intptr_t) layer.k->data;
-    const intptr_t sink = (intptr_t) layer.k_sink->data;
-    const intptr_t raw  = (intptr_t) layer.k_raw->data;
-
-    GGML_ASSERT(sink > base && raw > sink);
-    GGML_ASSERT((sink - base) % 4 == 0 && (raw - base) % 4 == 0);
-
-    ggml_kitty_set_regions(layer.k, (uint32_t) (sink - base), (uint32_t) (raw - base), 0);
-    return true;
+    return kitty_set_layer_regions(layer.k, layer.k_pages, layer.k_sink, layer.k_raw);
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
@@ -1598,7 +1614,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * k = layers[ikv].k;
+    auto * k = get_k_storage_attn(ctx, il);
 
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
@@ -1607,20 +1623,27 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
+    const bool kitty = k->type == GGML_TYPE_KITTY;
+    // A Kitty block is a whole page, so a token has no stride of its own. This
+    // paints the per-token extent the sink/raw regions follow; FA ignores these strides.
+    const auto row = [&](int64_t n) -> size_t {
+        return kitty ? size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS)*n/KITTY_CHANNELS : ggml_row_size(k->type, n);
+    };
+
     ggml_tensor * res = ggml_view_4d(ctx, k,
             hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
-            ggml_row_size(k->type, hparams.n_embd_head_k(il)),
-            ggml_row_size(k->type, n_embd_k_gqa),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+            row(hparams.n_embd_head_k(il)),                        // res->nb[1]
+            row(n_embd_k_gqa),                                     // res->nb[2]
+            row(n_embd_k_gqa*kv_size),                             // res->nb[3]
+            row(n_embd_k_gqa*kv_size)*sinfo.s0);
 
-    // a view does not inherit op_params, so Kitty's region offsets have to be
-    // re-attached here as well as after the permute in the attention graph
-    if (k->type == GGML_TYPE_KITTY) {
-        uint32_t so = 0, ro = 0, rl = 0;
-        if (ensure_kitty_regions(ikv) && ggml_kitty_get_regions(k, &so, &ro, &rl)) {
-            ggml_kitty_set_regions(res, so, ro, rl);
-        } else if (k->data != nullptr) {
+    // The cache owns the region descriptor; the view above inherits it, and the
+    // builder refreshes raw_len on the permuted tensor that attention reads.
+    if (kitty) {
+        ensure_kitty_regions(ikv);
+
+        struct ggml_kitty_regions regions;
+        if (k->data != nullptr && !ggml_kitty_get_regions(res, &regions)) {
             LLAMA_LOG_ERROR("%s: layer %d: K storage has no Kitty region offsets\n", __func__, il);
             GGML_ABORT("Kitty K storage is missing its region offsets");
         }
@@ -2773,7 +2796,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         io.write(&k_type_i, sizeof(k_type_i));
 
         // Write row size of key
-        const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const uint64_t k_size_row = kv_stream_row_size(k, n_embd_k_gqa);
         io.write(&k_size_row, sizeof(k_size_row));
 
         // Read each range of cells of k_size length and write out
@@ -3103,7 +3126,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         // Read row size of key
         uint64_t k_size_row_ref;
         io.read(&k_size_row_ref, sizeof(k_size_row_ref));
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = kv_stream_row_size(k, n_embd_k_gqa);
         if (k_size_row != k_size_row_ref) {
             LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
             return false;
@@ -3252,7 +3275,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
         auto * k = layer.k_stream[strm];
 
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = kv_stream_row_size(k, n_embd_k_gqa);
 
         if (is_contiguous) {
             ggml_backend_tensor_memset(k, 0, sinfo.head() * k_size_row, cell_count * k_size_row);

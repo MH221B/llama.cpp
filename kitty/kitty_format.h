@@ -96,6 +96,8 @@
  * handling is reasoned from the pre-publication allocation order, but untested.
  */
 
+#include "../ggml/src/ggml-kitty/kitty_layout.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -153,11 +155,11 @@ struct Error {
 /* -------------------------------------------------------------------------- */
 
 /* Standard Kitty boosts 12.5%; 32 channels is the Kitty-Pro variant. */
-constexpr uint32_t kDefaultGroupTokens = 128;
-constexpr uint32_t kDefaultHeadDim = 128;
-constexpr uint32_t kDefaultBoost = 16;
+constexpr uint32_t kDefaultGroupTokens = KITTY_GROUP_TOKENS;
+constexpr uint32_t kDefaultHeadDim = KITTY_CHANNELS;
+constexpr uint32_t kDefaultBoost = KITTY_BOOST;
 constexpr uint32_t kKittyProBoost = 32;
-constexpr uint32_t kDefaultSinkTokens = 32;
+constexpr uint32_t kDefaultSinkTokens = KITTY_SINK_TOKENS;
 constexpr uint32_t kDefaultWindowTokens = 128;
 
 /* Format limits, not implementation limits: G and D fit in 21 bits, which makes
@@ -166,6 +168,9 @@ constexpr uint32_t kDefaultWindowTokens = 128;
 constexpr uint32_t kMaxGroupTokens = 1u << 20;
 constexpr uint32_t kMaxHeadDim = 1u << 20;
 
+/* Boost ranking. Magnitude scores a channel by its mean |x| over the group (a
+ * constant channel by |x|); ReconstructionError by the squared error of the
+ * stored L=3 candidate. The production default is Magnitude. */
 enum class BoostSelection { Magnitude, ReconstructionError };
 
 struct Params {
@@ -419,37 +424,6 @@ Status encode_values(uint32_t head_dim, uint32_t tokens, const float* x,
 Status decode_values(uint32_t head_dim, uint32_t tokens, const uint32_t* words,
                      const uint16_t* params, float* out, Error* err = nullptr);
 
-/* State after attention and any completed Q-buffer commits. Endpoints are
- * exclusive absolute positions, shared between all heads of a sequence. */
-struct Regions {
-    uint64_t sink_end;
-    uint64_t k_pages_end;
-    uint64_t v_pages_end;
-    uint64_t v_local_begin;
-    uint64_t end;
-};
-Status regions_after_commit(uint64_t tokens, const Params& p, Regions* out);
-
-/* Raw FP16 region, physically [channel][head][position % capacity].
- * Bounds are absolute, half-open and at most capacity tokens wide. Tags reject
- * unwritten or overwritten ring entries; each region owns its own tags.
- * Separate objects may overlap intentionally (e.g. recent K and K staging);
- * the attention caller must select non-overlapping logical ranges. */
-class Fp16Region {
-public:
-    Status init(uint32_t channels, uint32_t heads, uint32_t capacity);
-    Status set_bounds(uint64_t begin, uint64_t end);
-    Status write(uint64_t position, uint32_t head, const uint16_t* values);
-    Status read(uint64_t position, uint32_t head, uint16_t* values) const;
-    size_t payload_bytes() const { return data_.size() * sizeof(uint16_t); }
-private:
-    uint32_t channels_ = 0, heads_ = 0, capacity_ = 0;
-    uint64_t begin_ = 0, end_ = 0;
-    std::vector<uint16_t> data_;
-    std::vector<uint64_t> positions_;
-    std::vector<uint8_t> valid_;
-};
-
 /* Vulkan seam: one self-contained standard Kitty K page. */
 struct KittyKPage {
     uint16_t scale[128];
@@ -458,11 +432,15 @@ struct KittyKPage {
     uint8_t dense[4096];
     uint8_t sparse[512];
 };
-static_assert(sizeof(KittyKPage) == 5248, "Kitty K page ABI");
-static_assert(offsetof(KittyKPage, zero) == 256, "Kitty K zero offset");
-static_assert(offsetof(KittyKPage, index) == 512, "Kitty K index offset");
-static_assert(offsetof(KittyKPage, dense) == 640, "Kitty K dense offset");
-static_assert(offsetof(KittyKPage, sparse) == 4736, "Kitty K sparse offset");
+static_assert(sizeof(KittyKPage) == KITTY_PAGE_BYTES, "Kitty K page ABI");
+static_assert(KITTY_PAGE_BYTES == KITTY_PAGE_WORDS * 4, "Kitty K page words");
+static_assert(offsetof(KittyKPage, scale) == KITTY_W_SCALE * 4, "Kitty K scale offset");
+static_assert(offsetof(KittyKPage, zero) == KITTY_W_ZERO * 4, "Kitty K zero offset");
+static_assert(offsetof(KittyKPage, index) == KITTY_W_SLOT * 4, "Kitty K index offset");
+static_assert(offsetof(KittyKPage, dense) == KITTY_W_DENSE * 4, "Kitty K dense offset");
+static_assert(offsetof(KittyKPage, sparse) == KITTY_W_SPARSE * 4, "Kitty K sparse offset");
+static_assert(KITTY_V_BYTES == KITTY_V_WORDS * 4, "Kitty V block ABI");
+static_assert(KITTY_V_WORDS == KITTY_CHANNELS / 16 + 1, "Kitty V block words");
 
 Status encode_k_page(const float* token_major, KittyKPage* out, Error* err = nullptr);
 Status decode_k_page(const KittyKPage& page, float* token_major, Error* err = nullptr);

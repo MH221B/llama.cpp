@@ -134,7 +134,9 @@ int main(int argc, char ** argv) {
         std::printf("device[%zu]: %s type=%d\n", i, nm, int(ggml_backend_dev_type(d)));
         if (!dev && nm && std::strstr(nm, "Vulkan") != nullptr) dev = d;
     }
-    if (!dev) { std::printf("FAIL: no GPU backend\n"); return 1; }
+    // 77 is the CTest skip convention: no Vulkan device is an environment gap,
+    // not a regression (see SKIP_RETURN_CODE in tools/CMakeLists.txt).
+    if (!dev) { std::printf("SKIP: no Vulkan device\n"); return 77; }
     std::printf("device: %s\n", ggml_backend_dev_name(dev));
 
     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
@@ -144,10 +146,15 @@ int main(int argc, char ** argv) {
     ggml_context * ctx = ggml_init(ip);
 
     // Creation order fixes the layout: pages, then sink, then raw.
-    // Storage is [D, H, n_kv] exactly as llama_kv_cache::get_k returns it; the
-    // graph then permutes to FA's [D, n_kv, H]. Mirroring that here means the
-    // region metadata has to survive a real permute node.
-    ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_KITTY, D, H, NKV, 1);
+    // The type's block is one whole page, so the storage is a page tensor
+    // [D*G, n_pages, H]; `k` is the per-token view the cache hands out, with
+    // the same shape and byte extent as before. The graph then permutes to FA's
+    // [D, n_kv, H], so the region metadata has to survive a real permute node.
+    ggml_tensor * k_pages = ggml_new_tensor_3d(ctx, GGML_TYPE_KITTY, D*G, NKV/G, H);
+    ggml_tensor * k = ggml_view_4d(ctx, k_pages, D, H, NKV, 1,
+                                   KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS,
+                                   size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS)*H,
+                                   size_t(KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS)*H*NKV, 0);
     ggml_tensor * sink = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, H, SINK);
     ggml_tensor * raw  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, H, RING);
     ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, NKV, H, 1);
@@ -161,15 +168,16 @@ int main(int argc, char ** argv) {
     const uint32_t raw_len = NKV - raw_begin;
     std::printf("groups=%u raw_begin=%u raw_len=%u\n", n_groups, raw_begin, raw_len);
     CHECK(raw_len >= 128 && raw_len <= 255, "raw_len out of range");
-    CHECK(k_bytes == uint64_t(NKV) * H * 41, "page extent must be 41 bytes per token per head");
+    CHECK(k_bytes == uint64_t(NKV) * H * (KITTY_PAGE_BYTES/KITTY_GROUP_TOKENS), "page extent must be 41 bytes per token per head");
 
     // Offsets the cache attaches to the KV tensor it hands to attention.
     const uint32_t true_sink_off = uint32_t(k_bytes);
     const uint32_t true_raw_off  = uint32_t(k_bytes + uint64_t(SINK_BYTES) * H);
-    ggml_kitty_set_regions(k, true_sink_off, true_raw_off, raw_len);
+    struct ggml_kitty_regions regions = { true_sink_off, true_raw_off, raw_len, true };
+    ggml_kitty_set_regions(k, &regions);
 
+    // No copy after this: the permute inherits the descriptor.
     ggml_tensor * kt = ggml_permute(ctx, k, 0, 2, 1, 3);
-    ggml_kitty_copy_regions(kt, k);
 
     const float scale = 1.0f / std::sqrt(float(D));
     ggml_tensor * out = ggml_flash_attn_ext(ctx, q, kt, v, mask, scale, 0.0f, 0.0f);
@@ -189,11 +197,12 @@ int main(int argc, char ** argv) {
     if (failures) return 1;
 
     {
-        uint32_t so = 0, ro = 0, rl = 0;
+        struct ggml_kitty_regions got = {};
         std::printf("storage regions found=%d | permuted regions found=%d\n",
-                    int(ggml_kitty_get_regions(k, &so, &ro, &rl)),
-                    int(ggml_kitty_get_regions(kt, &so, &ro, &rl)));
-        CHECK(ggml_kitty_get_regions(kt, &so, &ro, &rl) && so == true_sink_off && ro == true_raw_off && rl == raw_len,
+                    int(ggml_kitty_get_regions(k, &got)),
+                    int(ggml_kitty_get_regions(kt, &got)));
+        CHECK(ggml_kitty_get_regions(kt, &got) &&
+              got.sink_off == true_sink_off && got.raw_off == true_raw_off && got.raw_len == raw_len,
               "region offsets must reach the permuted tensor FA reads");
 
         // The defect this replaces: a KV view of fewer than `capacity` tokens
@@ -373,9 +382,9 @@ int main(int argc, char ** argv) {
         rl2 += double(ref[i]) * double(ref[i]);
     }
     std::printf("max abs = %.9g   rel L2 = %.9g\n", maxabs, std::sqrt(l2 / (rl2 + 1e-30)));
-    std::printf("RESULT: %s\n", maxabs < 2e-2 ? "PASS" : "FAIL");
+    std::printf("RESULT: %s\n", (failures == 0 && maxabs < 2e-2) ? "PASS" : "FAIL");
 
     ggml_free(ctx);
     ggml_backend_free(backend);
-    return maxabs < 2e-2 ? 0 : 1;
+    return (failures == 0 && maxabs < 2e-2) ? 0 : 1;
 }

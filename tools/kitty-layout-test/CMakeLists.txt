@@ -15,7 +15,6 @@ target_sources(kitty-layout-test PRIVATE
     "${LLAMA_KITTY_DIR}/kitty_dequant.cpp"
     "${LLAMA_KITTY_DIR}/kitty_page.cpp"
     "${LLAMA_KITTY_DIR}/kitty_value.cpp"
-    "${LLAMA_KITTY_DIR}/kitty_regions.cpp"
     "${LLAMA_KITTY_DIR}/kitty_ref_attn.cpp")
 
 target_include_directories(kitty-layout-test PRIVATE
