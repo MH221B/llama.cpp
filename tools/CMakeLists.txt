@@ -80,6 +80,11 @@ else()
                 set_tests_properties(${_t} PROPERTIES LABELS kitty SKIP_RETURN_CODE 77)
             endforeach()
 
+            # The cm1 mode forces the coopmat1 path and covers kitty V, so it
+            # needs its own entry: the default run does not set GGML_VK_FA_PATH.
+            add_test(NAME kitty-gqa-cm1-test COMMAND kitty-gqa-test cm1)
+            set_tests_properties(kitty-gqa-cm1-test PROPERTIES LABELS kitty SKIP_RETURN_CODE 77)
+
             if (LLAMA_KITTY_MODEL)
                 # Decodes a real model, so it only exists when a path is given.
                 add_test(NAME kitty-check COMMAND kitty-check

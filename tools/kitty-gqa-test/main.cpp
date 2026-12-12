@@ -39,12 +39,17 @@
 // src/llama-kv-cache-kitty.h does, and requires the page to match a whole-group pack.
 //
 // Usage: kitty-gqa-test [mode] [kv:used:nq ...]
+//
+// mode "cm1" pins GGML_VK_FA_PATH=cm1 and runs each case three ways: Kitty K
+// with F16 V, F16 K with Kitty V, and both. The oracle is ref_attention_full,
+// so the V side reads v_words/v_params/v_quant_end. A scalar fallback aborts.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 
 #include "kitty_format.h"
+#include "kitty_ref_attn.h"
 #include "ggml-kitty/kitty_layout.h"
 
 #include <algorithm>
@@ -69,6 +74,11 @@ static constexpr size_t   PAGE_WORDS = PAGE_BYTES / 4;   // 1312
 // oracle). The measured floor is printed next to it: the mutations are one to
 // two orders of magnitude above it, and the byte-level page check is exact.
 static constexpr double TOL = 1e-2;
+
+// cm1 runs the same accessor through a different tile/accumulation shape. The
+// measured floor over the cases below is 9.9e-4, in the sink-only regime; 5e-3
+// is 5x that and 28x below the observed one-channel slip (0.14).
+static constexpr double TOL_CM1 = 5e-3;
 
 static int failures = 0;
 
@@ -134,7 +144,12 @@ struct Layout {
     ggml_tensor * k16_fa  = nullptr;
     ggml_tensor * q_pre   = nullptr;   // [D, HQ, nq] contiguous
     ggml_tensor * q       = nullptr;
-    ggml_tensor * v       = nullptr;   // [D, H_kv, kv]
+    ggml_tensor * v       = nullptr;   // [D, H_kv, kv] F16
+    ggml_tensor * v_store = nullptr;   // [D*H_kv, kv, 1] GGML_TYPE_KITTY_V
+    ggml_tensor * v_view  = nullptr;   // get_v(): [D, H_kv, kv, 1]
+    ggml_tensor * v_stage = nullptr;   // [D, used, H_kv] F16 pack source
+    ggml_tensor * v_pack  = nullptr;   // ggml_kitty_v_pack result
+    ggml_tensor * v_fa    = nullptr;   // permute(0,2,1,3) - what the backend reads
     ggml_tensor * mask    = nullptr;
     ggml_tensor * out     = nullptr;
     std::vector<ggml_tensor *> pack;       // clean pack, one per complete group
@@ -142,7 +157,7 @@ struct Layout {
 };
 
 static Layout make_graph(ggml_context * ctx, const Case & c, const Geom & G,
-                         bool kitty, const char * mutate) {
+                         bool kitty, bool kitty_v, const char * mutate) {
     Layout L;
 
     if (kitty) {
@@ -218,13 +233,27 @@ static Layout make_graph(ggml_context * ctx, const Case & c, const Geom & G,
     L.q_pre = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, HQ, c.nq, 1);
     L.q     = ggml_permute(ctx, L.q_pre, 0, 2, 1, 3);
 
-    // v: same layout as the cache's V view + permute (F16, dense).
-    L.v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, HKV, c.kv);
-    ggml_tensor * v_fa = ggml_permute(ctx, L.v, 0, 2, 1, 3);
+    if (kitty_v) {
+        // Production V storage, built the way llama-kv-cache.cpp:316 and get_v()
+        // build it: [D*H_kv, kv, 1] KITTY_V, viewed as [D, H_kv, kv, 1] with the
+        // head row as the block stride, then permuted for attention.
+        L.v_store = ggml_new_tensor_3d(ctx, GGML_TYPE_KITTY_V, D*HKV, c.kv, 1);
+        L.v_stage = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, c.used, HKV);
+        L.v_pack  = ggml_kitty_v_pack(ctx, L.v_stage, L.v_store, 0, (int32_t) c.used);
+        L.v_view  = ggml_view_4d(ctx, L.v_pack, D, HKV, c.kv, 1,
+                                 ggml_row_size(GGML_TYPE_KITTY_V, D),
+                                 ggml_row_size(GGML_TYPE_KITTY_V, D*HKV),
+                                 ggml_row_size(GGML_TYPE_KITTY_V, D*HKV*c.kv), 0);
+        L.v_fa    = ggml_permute(ctx, L.v_view, 0, 2, 1, 3);
+    } else {
+        // v: same layout as the cache's V view + permute (F16, dense).
+        L.v    = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, HKV, c.kv);
+        L.v_fa = ggml_permute(ctx, L.v, 0, 2, 1, 3);
+    }
 
     L.mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, c.kv, c.nq);
 
-    L.out = ggml_flash_attn_ext(ctx, L.q, kitty ? L.k_fa : L.k16_fa, v_fa, L.mask,
+    L.out = ggml_flash_attn_ext(ctx, L.q, kitty ? L.k_fa : L.k16_fa, L.v_fa, L.mask,
                                 1.0f / std::sqrt(float(D)), 0.0f, 0.0f);
     // llama-graph.cpp:3312
     ggml_prec_set_acc(L.out, GGML_PREC_F32);
@@ -278,6 +307,16 @@ static float page_from_layout(const uint8_t * page, uint32_t c, uint32_t lane) {
         q |= ((sw >> sh) & 3u) << 2;
     }
     const float s = ggml_fp16_to_fp32(sb), z = ggml_fp16_to_fp32(zb);
+    return (s == 0.0f) ? z : (float(q) - z) * s;
+}
+
+// One packed V block (9 words) decoded with the published byte layout: word c/16
+// holds channel c in bits 2*(c%16), word 8 holds scale | zero << 16.
+static float v_from_layout(const uint32_t * w, uint32_t c) {
+    const uint32_t sz = w[KITTY_V_WORDS - 1u];
+    const float s = ggml_fp16_to_fp32(uint16_t(sz & 0xffffu));
+    const float z = ggml_fp16_to_fp32(uint16_t(sz >> 16));
+    const uint32_t q = (w[c / 16u] >> (2u * (c % 16u))) & 3u;
     return (s == 0.0f) ? z : (float(q) - z) * s;
 }
 
@@ -338,20 +377,23 @@ struct Result {
     double maxabs     = 0.0;   // GPU vs region-decoded oracle (pass criterion)
     double maxabs_ref = 0.0;   // GPU vs reference-K oracle (includes page loss)
     double gap        = 0.0;   // decoded oracle vs reference oracle (CPU only)
+    bool   full       = false; // oracle is kitty::ref_attention_full
     std::vector<double> per_head;
 };
 
-static Result run_case(ggml_backend_t backend, const Case & c, bool kitty,
-                       const char * mutate, bool verbose) {
+static Result run_case(ggml_backend_t backend, const Case & c, bool kitty, bool kitty_v,
+                       const char * mutate, bool verbose, bool full_oracle) {
     Result R;
+    R.full = full_oracle;
     R.per_head.assign(HQ, 0.0);
 
     const Geom G = geom(c);
     ggml_context * ctx = ggml_init({ 256u * 1024u * 1024u, nullptr, /* no_alloc */ true });
-    Layout L = make_graph(ctx, c, G, kitty, mutate);
+    Layout L = make_graph(ctx, c, G, kitty, kitty_v, mutate);
 
     if (!ggml_backend_alloc_ctx_tensors(ctx, backend)) {
-        std::printf("FAIL: alloc_ctx_tensors kv=%u used=%u kitty=%d\n", c.kv, c.used, int(kitty));
+        std::printf("FAIL: alloc_ctx_tensors kv=%u used=%u kitty=%d kitty_v=%d\n",
+                    c.kv, c.used, int(kitty), int(kitty_v));
         ++failures;
         ggml_free(ctx);
         return R;
@@ -484,6 +526,16 @@ static Result run_case(ggml_backend_t backend, const Case & c, bool kitty,
             for (uint32_t ch = 0; ch < D; ++ch)
                 v_host[(size_t(t)*HKV + h)*D + ch] = ggml_fp32_to_fp16(v_ref(t, h, ch));
 
+    // KITTY_V pack source: [D, used, H_kv], element (c, t, h) at c + t*D + h*D*used.
+    std::vector<uint16_t> v_stage_host(size_t(D) * c.used * HKV, 0);
+    if (kitty_v) {
+        for (uint32_t t = 0; t < c.used; ++t)
+            for (uint32_t h = 0; h < HKV; ++h)
+                for (uint32_t ch = 0; ch < D; ++ch)
+                    v_stage_host[size_t(ch) + size_t(t)*D + size_t(h)*D*c.used] =
+                        ggml_fp32_to_fp16(v_ref(t, h, ch));
+    }
+
     // q: positions used-nq .. used-1 (a final prefill chunk or a decode step)
     std::vector<int64_t> qpos(c.nq);
     for (uint32_t i = 0; i < c.nq; ++i) qpos[i] = int64_t(c.used) - int64_t(c.nq) + int64_t(i);
@@ -520,7 +572,14 @@ static Result run_case(ggml_backend_t backend, const Case & c, bool kitty,
 
     // ---- upload ----------------------------------------------------------
     ggml_backend_tensor_set(L.q_pre, q_host.data(), 0, q_host.size()*4);
-    ggml_backend_tensor_set(L.v,     v_host.data(), 0, v_host.size()*2);
+    if (kitty_v) {
+        ggml_backend_tensor_set(L.v_stage, v_stage_host.data(), 0, v_stage_host.size()*2);
+        // Unwritten V blocks stay zero, so a stale read decodes as 0.
+        const std::vector<uint8_t> zero_v(ggml_nbytes(L.v_store), 0);
+        ggml_backend_tensor_set(L.v_store, zero_v.data(), 0, zero_v.size());
+    } else {
+        ggml_backend_tensor_set(L.v, v_host.data(), 0, v_host.size()*2);
+    }
     ggml_backend_tensor_set(L.mask,  mask_host.data(), 0, mask_host.size()*2);
     if (kitty) {
         ggml_backend_tensor_set(L.k_sink,  sink_host.data(),  0, sink_host.size()*2);
@@ -700,12 +759,30 @@ static Result run_case(ggml_backend_t backend, const Case & c, bool kitty,
         }
     }
 
+    // ---- phase A2: pack V, read the blocks back --------------------------
+    std::vector<uint8_t> v_back;
+    if (kitty_v) {
+        ggml_cgraph * gfV = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gfV, L.v_pack);
+        const ggml_status stV = ggml_backend_graph_compute(backend, gfV);
+        if (stV != GGML_STATUS_SUCCESS) {
+            std::printf("FAIL: V pack compute kv=%u used=%u status=%d\n", c.kv, c.used, int(stV));
+            ++failures;
+            ggml_backend_buffer_free(kitty ? L.k_pages->buffer : L.k16->buffer);
+            ggml_free(ctx);
+            return R;
+        }
+        v_back.resize(ggml_nbytes(L.v_store));
+        ggml_backend_tensor_get(L.v_store, v_back.data(), 0, v_back.size());
+    }
+
     // ---- phase B: flash attention ---------------------------------------
     ggml_cgraph * gfB = ggml_new_graph(ctx);
     if (kitty) {
         const std::vector<ggml_tensor *> & pk = L.pack_alt.empty() ? L.pack : L.pack_alt;
         for (ggml_tensor * p : pk) ggml_build_forward_expand(gfB, p);
     }
+    if (kitty_v) ggml_build_forward_expand(gfB, L.v_pack);
     ggml_build_forward_expand(gfB, L.out);
     const ggml_status st = ggml_backend_graph_compute(backend, gfB);
     if (st != GGML_STATUS_SUCCESS) {
@@ -721,39 +798,117 @@ static Result run_case(ggml_backend_t backend, const Case & c, bool kitty,
     ggml_backend_tensor_get(L.out, got.data(), 0, got.size()*4);
 
     // ---- oracles ---------------------------------------------------------
-    std::vector<double> v_dense(size_t(c.used)*HKV*D);
-    for (uint32_t t = 0; t < c.used; ++t)
-        for (uint32_t h = 0; h < HKV; ++h)
-            for (uint32_t ch = 0; ch < D; ++ch)
-                v_dense[(size_t(t)*HKV + h)*D + ch] = f16(v_ref(t, h, ch));
+    // Existing modes keep the two double-precision oracles. The cm1 mode uses
+    // kitty::ref_attention_full, which reads the packed V through v_words,
+    // v_params and v_quant_end instead of a new decoder.
+    std::vector<double> oracle_out(got.size(), 0.0);
 
-    // (a) reference K, F16-rounded the way the cache stores sink/ring
-    std::vector<double> k_refd(size_t(c.used)*HKV*D);
-    for (uint32_t t = 0; t < c.used; ++t)
-        for (uint32_t h = 0; h < HKV; ++h)
-            for (uint32_t ch = 0; ch < D; ++ch)
-                k_refd[(size_t(t)*HKV + h)*D + ch] = f16(k_ref(t, h, ch));
+    if (!full_oracle) {
+        std::vector<double> v_dense(size_t(c.used)*HKV*D);
+        for (uint32_t t = 0; t < c.used; ++t)
+            for (uint32_t h = 0; h < HKV; ++h)
+                for (uint32_t ch = 0; ch < D; ++ch)
+                    v_dense[(size_t(t)*HKV + h)*D + ch] = f16(v_ref(t, h, ch));
 
-    // (b) what the GPU is supposed to read: F16 in sink/ring, page bytes decoded
-    // with the published layout in the page range
-    std::vector<double> k_dec = k_refd;
-    if (kitty) {
-        for (uint32_t p = 0; p < G.pages_read; ++p) {
-            for (uint32_t h = 0; h < HKV; ++h) {
-                const uint8_t * page = pages_back.data() + (size_t(p)*HKV + h)*PAGE_BYTES;
-                for (uint32_t lane = 0; lane < GROUP; ++lane) {
-                    const uint32_t pos = SINK + p*GROUP + lane;
-                    if (pos >= c.used) continue;
-                    for (uint32_t ch = 0; ch < D; ++ch)
-                        k_dec[(size_t(pos)*HKV + h)*D + ch] = page_from_layout(page, ch, lane);
+        // (a) reference K, F16-rounded the way the cache stores sink/ring
+        std::vector<double> k_refd(size_t(c.used)*HKV*D);
+        for (uint32_t t = 0; t < c.used; ++t)
+            for (uint32_t h = 0; h < HKV; ++h)
+                for (uint32_t ch = 0; ch < D; ++ch)
+                    k_refd[(size_t(t)*HKV + h)*D + ch] = f16(k_ref(t, h, ch));
+
+        // (b) what the GPU is supposed to read: F16 in sink/ring, page bytes decoded
+        // with the published layout in the page range
+        std::vector<double> k_dec = k_refd;
+        if (kitty) {
+            for (uint32_t p = 0; p < G.pages_read; ++p) {
+                for (uint32_t h = 0; h < HKV; ++h) {
+                    const uint8_t * page = pages_back.data() + (size_t(p)*HKV + h)*PAGE_BYTES;
+                    for (uint32_t lane = 0; lane < GROUP; ++lane) {
+                        const uint32_t pos = SINK + p*GROUP + lane;
+                        if (pos >= c.used) continue;
+                        for (uint32_t ch = 0; ch < D; ++ch)
+                            k_dec[(size_t(pos)*HKV + h)*D + ch] = page_from_layout(page, ch, lane);
+                    }
                 }
             }
         }
-    }
 
-    std::vector<double> ref_b, ref_a;
-    ref_attention(c, qpos, q_host, k_dec,   v_dense, ref_b);
-    ref_attention(c, qpos, q_host, k_refd,  v_dense, ref_a);
+        std::vector<double> ref_b, ref_a;
+        ref_attention(c, qpos, q_host, k_dec,   v_dense, ref_b);
+        ref_attention(c, qpos, q_host, k_refd,  v_dense, ref_a);
+        oracle_out = ref_b;
+
+        for (uint32_t i = 0; i < c.nq; ++i)
+            for (uint32_t h = 0; h < HQ; ++h)
+                for (uint32_t ch = 0; ch < D; ++ch) {
+                    const size_t idx = (size_t(i)*HQ + h)*D + ch;
+                    R.maxabs_ref = std::fmax(R.maxabs_ref, std::fabs(double(got[idx]) - ref_a[idx]));
+                    R.gap        = std::fmax(R.gap,        std::fabs(ref_a[idx] - ref_b[idx]));
+                }
+    } else {
+        kitty::FullAttentionLayout lay{};
+        lay.n_tokens     = c.used;
+        lay.n_heads_kv   = HKV;
+        lay.sink_end     = kitty ? SINK : 0;
+        lay.window_begin = kitty ? G.raw_begin : 0;
+        // V is quantized exactly where K is paged. Without K pages there is no
+        // page range, so the oracle takes V from v_raw (F16 of the packed row).
+        lay.v_quant_end  = (kitty && kitty_v) ? lay.window_begin : lay.sink_end;
+
+        std::vector<uint16_t> k_window;
+        if (kitty) {
+            lay.k_sink  = sink_host.data();
+            lay.k_pages = reinterpret_cast<const kitty::KittyKPage *>(pages_back.data());
+            k_window.resize(size_t(c.used - lay.window_begin)*HKV*D, 0);
+            for (uint32_t t = lay.window_begin; t < c.used; ++t)
+                for (uint32_t h = 0; h < HKV; ++h)
+                    for (uint32_t ch = 0; ch < D; ++ch)
+                        k_window[((size_t(t - lay.window_begin)*HKV + h))*D + ch] =
+                            ggml_fp32_to_fp16(k_ref(t, h, ch));
+            lay.k_window = k_window.data();
+        } else {
+            lay.k_window = k16_host.data();
+        }
+
+        const uint32_t * VW = v_back.empty() ? nullptr : reinterpret_cast<const uint32_t *>(v_back.data());
+        auto vblk = [&](uint32_t t, uint32_t h) -> const uint32_t * {
+            return VW + (size_t(t)*HKV + h)*KITTY_V_WORDS;
+        };
+
+        std::vector<uint32_t> v_words;
+        std::vector<uint16_t> v_params;
+        std::vector<uint16_t> v_raw(size_t(c.used)*HKV*D, 0);
+        const uint32_t n_vq = lay.v_quant_end - lay.sink_end;
+        if (n_vq > 0) {
+            v_words.assign(size_t(n_vq)*HKV*8, 0);
+            v_params.assign(size_t(n_vq)*HKV*2, 0);
+            for (uint32_t t = lay.sink_end; t < lay.v_quant_end; ++t)
+                for (uint32_t h = 0; h < HKV; ++h) {
+                    const size_t i = size_t(t - lay.sink_end)*HKV + h;
+                    std::memcpy(&v_words[i*8], vblk(t, h), 8*4);
+                    v_params[i*2 + 0] = uint16_t(vblk(t, h)[KITTY_V_WORDS - 1u] & 0xffffu);
+                    v_params[i*2 + 1] = uint16_t(vblk(t, h)[KITTY_V_WORDS - 1u] >> 16);
+                }
+            lay.v_words  = v_words.data();
+            lay.v_params = v_params.data();
+        }
+        for (uint32_t t = 0; t < c.used; ++t)
+            for (uint32_t h = 0; h < HKV; ++h)
+                for (uint32_t ch = 0; ch < D; ++ch)
+                    v_raw[(size_t(t)*HKV + h)*D + ch] = kitty_v
+                        ? ggml_fp32_to_fp16(v_from_layout(vblk(t, h), ch))
+                        : v_host[(size_t(t)*HKV + h)*D + ch];
+        lay.v_raw = v_raw.data();
+
+        std::vector<float> ref_full(got.size(), 0.0f);
+        kitty::Error kerr{};
+        const kitty::Status ost = kitty::ref_attention_full(lay, HQ, c.nq, qpos.data(),
+                1.0f / std::sqrt(float(D)), q_host.data(), ref_full.data(), &kerr);
+        CHECK(ost == kitty::OK, "ref_attention_full failed (%d) at kv=%u used=%u",
+              int(ost), c.kv, c.used);
+        for (size_t i = 0; i < oracle_out.size(); ++i) oracle_out[i] = double(ref_full[i]);
+    }
 
     double l2 = 0.0, rl2 = 0.0;
     for (uint32_t i = 0; i < c.nq; ++i) {
@@ -762,14 +917,12 @@ static Result run_case(ggml_backend_t backend, const Case & c, bool kitty,
             for (uint32_t ch = 0; ch < D; ++ch) {
                 const size_t idx = (size_t(i)*HQ + h)*D + ch;
                 const double g = double(got[idx]);
-                const double e = ref_b[idx];
+                const double e = oracle_out[idx];
                 const double d = std::fabs(g - e);
                 R.per_head[h] = std::fmax(R.per_head[h], d);
                 qmax = std::fmax(qmax, d);
                 l2 += d*d;
                 rl2 += e*e;
-                R.maxabs_ref = std::fmax(R.maxabs_ref, std::fabs(g - ref_a[idx]));
-                R.gap        = std::fmax(R.gap,        std::fabs(ref_a[idx] - e));
             }
         }
         if (verbose) std::printf("    qpos=%lld self max abs = %.9g\n", (long long) qpos[i], qmax);
@@ -807,14 +960,25 @@ int main(int argc, char ** argv) {
     const char * mutate = (argc > 1) ? argv[1] : "none";
     const char * must_fail[] = { "sink_off", "raw_off", "raw_len", "sink_h4", "mask_keep",
                                  "page_g1", "page_ng2", "page_data" };
-    const char * must_pass[] = { "none", "stale", "stale_pages", "carry_bad" };
+    const char * must_pass[] = { "none", "stale", "stale_pages", "carry_bad", "cm1" };
     bool known = false, expect_fail = false;
     for (const char * m : must_fail) { if (std::strcmp(m, mutate) == 0) { known = true; expect_fail = true; } }
     for (const char * m : must_pass) { if (std::strcmp(m, mutate) == 0) { known = true; } }
     if (!known) {
-        std::printf("usage: %s [none|stale|stale_pages|carry_bad|sink_off|raw_off|raw_len|sink_h4|mask_keep|"
+        std::printf("usage: %s [none|stale|stale_pages|carry_bad|cm1|sink_off|raw_off|raw_len|sink_h4|mask_keep|"
                     "page_g1|page_ng2|page_data] [kv:used:nq ...]\n", argv[0]);
         return 2;
+    }
+    const bool cm1_mode = std::strcmp(mutate, "cm1") == 0;
+
+    // The cm1 mode pins the path, so a silent scalar fallback aborts instead of
+    // passing. Set before any graph runs; the backend reads it once.
+    if (cm1_mode) {
+#ifdef _WIN32
+        _putenv_s("GGML_VK_FA_PATH", "cm1");
+#else
+        setenv("GGML_VK_FA_PATH", "cm1", 1);
+#endif
     }
 
     // The failing model runs: same cache capacities and ubatch sizes, with
@@ -825,6 +989,20 @@ int main(int argc, char ** argv) {
         { 288, 288, 32 },
         { 416, 416, 32 },
     };
+    if (cm1_mode) {
+        // Production prefill row count with every region live: sink, ring and
+        // packed pages are all read. The small cases read no packed page: the
+        // F16 sink covers 0..31 and the F16 ring covers the rest. nq cannot
+        // exceed used, so 512 rows are impossible below kv=512.
+        cases = {
+            { 32, 32, 32 },
+            { 64, 64, 32 }, { 64, 64, 64 },
+            { 160, 160, 32 }, { 160, 160, 160 },
+            { 512, 352, 32 }, { 512, 512, 32 },
+            { 288, 288, 32 }, { 416, 416, 32 },
+            { 2048, 2048, 32 }, { 2048, 2048, 512 },
+        };
+    }
     if (argc > 2) {
         cases.clear();
         for (int i = 2; i < argc; ++i) {
@@ -865,9 +1043,30 @@ int main(int argc, char ** argv) {
         std::printf("-- %s: %u packed page(s), %u read, raw window [%u,%u)\n",
                     tag, G.n_groups, G.pages_read, G.raw_begin, c.used);
 
+        if (cm1_mode) {
+            // Same shape, three K/V splits. All must run the cm1 path (the hook
+            // aborts otherwise) and all are compared against ref_attention_full.
+            struct Variant { bool k; bool v; const char * name; };
+            const Variant variants[] = {
+                { true,  false, "K-only" },
+                { false, true,  "V-only" },
+                { true,  true,  "K+V"    },
+            };
+            for (const Variant & var : variants) {
+                Result R = run_case(vk, c, var.k, var.v, "none", false, true);
+                const bool pass = R.maxabs < TOL_CM1;
+                std::printf("%-28s %-6s cm1 self max abs = %.9g  %s\n",
+                            tag, var.name, R.maxabs, pass ? "PASS" : "FAIL");
+                ++n_expect_pass;
+                if (pass) ++n_pass;
+                else ++failures;
+            }
+            std::printf("\n");
+            continue;
+        }
         // Control: identical shape, stock F16 K.
         {
-            Result R = run_case(vk, c, /*kitty*/ false, "none", false);
+            Result R = run_case(vk, c, /*kitty*/ false, /*kitty_v*/ false, "none", false, false);
             std::printf("%-28s F16   self max abs = %.9g  %s\n", tag, R.maxabs,
                         R.maxabs < TOL ? "PASS" : "FAIL");
             ++n_expect_pass;
@@ -879,7 +1078,7 @@ int main(int argc, char ** argv) {
             const bool verbose = std::strcmp(mutate, "none") == 0 ||
                                  std::strcmp(mutate, "stale") == 0 ||
                                  std::strcmp(mutate, "stale_pages") == 0;
-            Result R = run_case(vk, c, /*kitty*/ true, mutate, verbose);
+            Result R = run_case(vk, c, /*kitty*/ true, /*kitty_v*/ false, mutate, verbose, false);
             const bool pass = R.maxabs < TOL;
             const bool relevant = mutation_relevant(c, G, mutate);
             std::printf("%-28s KITTY self max abs = %.9g  %s   (vs reference-K: %.9g, cpu gap %.9g)%s\n",

@@ -1473,17 +1473,19 @@ static vk_fa_type_support ggml_vk_fa_type_support(ggml_type type) {
     case GGML_TYPE_Q8_0:
     case GGML_TYPE_IQ4_NL:
         return { true, true, true };
-    // Kitty K and Kitty V have only a scalar accessor: CM2 loads K directly and
-    // CM1-flip uses stride-derived addresses, so both bypass the packed layout.
+    // Kitty K and Kitty V have a scalar accessor and a CM1 one. CM2 loads K
+    // directly and CM1-flip uses stride-derived addresses, so both bypass the
+    // packed layout and stay off.
     case GGML_TYPE_KITTY:
     case GGML_TYPE_KITTY_V:
-        return { true, false, false };
+        return { true, true, false };
     default:
         return { false, false, false };
     }
 }
 
 vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, uint32_t n_kv_heads, ggml_type k_type, ggml_type v_type, bool f32acc, uint32_t qk_ratio, bool kv_rows, bool allow_flip) {
+    static const char * force_fa_path = getenv("GGML_VK_FA_PATH");
     const vk_fa_type_support k_support = ggml_vk_fa_type_support(k_type);
     const vk_fa_type_support v_support = ggml_vk_fa_type_support(v_type);
     FaCodePath path = (device->coopmat2 && k_support.cm2 && v_support.cm2) ? FA_COOPMAT2 :
@@ -1522,6 +1524,27 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     // scalar is faster than coopmat when N==1
     if (n_rows == 1 && (path == FA_COOPMAT1 || path == FA_COOPMAT2)) {
         path = FA_SCALAR;
+    }
+
+    // Tests pin the path so a fallback cannot pass silently. Unset: unchanged.
+    if (force_fa_path != nullptr) {
+        FaCodePath want;
+        if (strcmp(force_fa_path, "scalar") == 0) {
+            want = FA_SCALAR;
+        } else if (strcmp(force_fa_path, "cm1") == 0) {
+            want = FA_COOPMAT1;
+        } else if (strcmp(force_fa_path, "cm2") == 0) {
+            want = FA_COOPMAT2;
+        } else {
+            fprintf(stderr, "GGML_VK_FA_PATH=%s is not scalar, cm1 or cm2\n", force_fa_path);
+            GGML_ABORT("GGML_VK_FA_PATH value is not scalar, cm1 or cm2");
+        }
+        if (path != want) {
+            const char * selected = path == FA_COOPMAT2 ? "cm2" : path == FA_COOPMAT1 ? "cm1" : "scalar";
+            fprintf(stderr, "GGML_VK_FA_PATH=%s requested, selected %s (K=%s V=%s)\n",
+                    force_fa_path, selected, ggml_type_name(k_type), ggml_type_name(v_type));
+            GGML_ABORT("GGML_VK_FA_PATH refused the selected path");
+        }
     }
 
     switch (path) {
