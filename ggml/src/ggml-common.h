@@ -255,6 +255,25 @@ typedef struct {
 } block_q8_0;
 static_assert(sizeof(block_q8_0) == sizeof(ggml_half) + QK8_0, "wrong q8_0 block size/padding");
 
+#define QK_TQ3_0 32
+typedef struct {
+    uint8_t qs[12];
+    ggml_half d;
+} block_tq3_0;
+static_assert(sizeof(block_tq3_0) == 12 + sizeof(ggml_half), "wrong tq3_0 block size/padding");
+
+// TQ4_0: 4-bit Lloyd-Max + 1-bit QJL residual for unbiased inner products
+// 16 bytes qs (4b ├ù 32) + 4 bytes qjl (1b ├ù 32) + fp16 d + fp16 dj = 24 bytes per 32
+// = 6 bits/value, 2.67x compression vs f16
+#define QK_TQ4_0 32
+typedef struct {
+    uint8_t  qs[16];    // 4-bit indices into 16-level Gaussian Lloyd-Max codebook
+    uint8_t  qjl[4];    // sign bits of QJL projection of residual
+    ggml_half d;        // main quantizer scale (row-L2 normalized)
+    ggml_half dj;       // residual norm / sqrt(32)
+} block_tq4_0;
+static_assert(sizeof(block_tq4_0) == 16 + 4 + 2*sizeof(ggml_half), "wrong tq4_0 block size/padding");
+
 #define QK8_1 32
 typedef struct {
     GGML_EXTENSION union {

@@ -13,6 +13,13 @@
 #include <stdlib.h> // for qsort
 #include <stdio.h>  // for GGML_ASSERT
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
 #endif
@@ -2439,6 +2446,583 @@ size_t quantize_tq2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     const size_t row_size = ggml_row_size(GGML_TYPE_TQ2_0, n_per_row);
     quantize_row_tq2_0_ref(src, dst, (int64_t)nrow*n_per_row);
     return nrow * row_size;
+}
+
+static const float tq3_centroids[8] = {-2.1519f, -1.3439f, -0.7560f, -0.2451f, 0.2451f, 0.7560f, 1.3439f, 2.1519f};
+static const float tq3_boundaries[7] = {-1.7479f, -1.0500f, -0.5006f, 0.0f, 0.5006f, 1.0500f, 1.7479f};
+static const float tq3_signs[QK_TQ3_0] = {1,-1,1,1,-1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,1,-1,-1,1,1,-1,1,-1,-1,1,1,1,-1,-1,1,-1};
+static const float tq3_inv_sqrt_32 = 0.17677669529663688f;
+static const float tq3_centroid_rms = 1.3364f;
+
+static void tq3_wht32(float * x, bool inverse) {
+    if (!inverse) {
+        for (int i = 0; i < QK_TQ3_0; ++i) {
+            x[i] *= tq3_signs[i];
+        }
+    }
+
+    for (int step = 1; step < QK_TQ3_0; step <<= 1) {
+        for (int i = 0; i < QK_TQ3_0; i += step * 2) {
+            for (int j = i; j < i + step; ++j) {
+                const float a = x[j];
+                const float b = x[j + step];
+                x[j] = a + b;
+                x[j + step] = a - b;
+            }
+        }
+    }
+
+    if (inverse) {
+        for (int i = 0; i < QK_TQ3_0; ++i) {
+            x[i] *= tq3_inv_sqrt_32 * tq3_signs[i];
+        }
+    } else {
+        for (int i = 0; i < QK_TQ3_0; ++i) {
+            x[i] *= tq3_inv_sqrt_32;
+        }
+    }
+}
+
+static uint8_t tq3_quantize_scalar(float x) {
+    uint8_t idx = 0;
+    for (int i = 0; i < 7; ++i) {
+        if (x > tq3_boundaries[i]) {
+            ++idx;
+        }
+    }
+    return idx;
+}
+
+void quantize_row_tq3_0_ref(const float * GGML_RESTRICT x, block_tq3_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ3_0 == 0);
+    const int64_t nb = k / QK_TQ3_0;
+
+    // Rotate all blocks first (WHT per block; signs applied locally).
+    // Then compute ONE L2 norm across the whole row ΓÇö aligning with TurboQuant's
+    // per-vector normalization (Zandieh et al. 2025, arXiv 2504.19874).
+    // This replaces per-block RMS scaling which amplified inter-block
+    // quantization drift in attention K/Q dot products.
+    //
+    // Memory: one float[nb][32] buffer on the stack cap by nbΓëñ32 (row Γëñ 1024 floats).
+    // For larger rows we chunk.
+    #define TQ3_MAX_BLOCKS_PER_ROW 32
+    if (nb > TQ3_MAX_BLOCKS_PER_ROW) {
+        // Fall back to per-block scale for very large rows (>1024 elements).
+        // Should never happen in practice for KV cache head_dim Γëñ 256.
+        for (int64_t i = 0; i < nb; ++i) {
+            float rotated[QK_TQ3_0];
+            for (int j = 0; j < QK_TQ3_0; ++j) rotated[j] = x[i*QK_TQ3_0 + j];
+            tq3_wht32(rotated, false);
+            float sumsq = 0.0f;
+            for (int j = 0; j < QK_TQ3_0; ++j) sumsq += rotated[j] * rotated[j];
+            float d = sqrtf(sumsq / QK_TQ3_0) / tq3_centroid_rms;
+            if (d <= 0.0f) d = 1e-8f;
+            y[i].d = GGML_FP32_TO_FP16(d);
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            const float id = 1.0f / d;
+            for (int j = 0; j < QK_TQ3_0; ++j) {
+                const uint8_t idx = tq3_quantize_scalar(rotated[j] * id);
+                const int bit = j * 3; const int byte = bit / 8; const int shift = bit % 8;
+                y[i].qs[byte] |= idx << shift;
+                if (shift > 5) y[i].qs[byte + 1] |= idx >> (8 - shift);
+            }
+        }
+        return;
+    }
+
+    float rotated[TQ3_MAX_BLOCKS_PER_ROW][QK_TQ3_0];
+    float row_sumsq = 0.0f;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int j = 0; j < QK_TQ3_0; ++j) {
+            rotated[i][j] = x[i*QK_TQ3_0 + j];
+        }
+        tq3_wht32(rotated[i], false);
+        for (int j = 0; j < QK_TQ3_0; ++j) {
+            row_sumsq += rotated[i][j] * rotated[i][j];
+        }
+    }
+
+    float d = sqrtf(row_sumsq / (nb * QK_TQ3_0)) / tq3_centroid_rms;
+    if (d <= 0.0f) d = 1e-8f;
+    const float id = 1.0f / d;
+    const ggml_half dh = GGML_FP32_TO_FP16(d);
+
+    for (int64_t i = 0; i < nb; ++i) {
+        y[i].d = dh;
+        memset(y[i].qs, 0, sizeof(y[i].qs));
+        for (int j = 0; j < QK_TQ3_0; ++j) {
+            const uint8_t idx = tq3_quantize_scalar(rotated[i][j] * id);
+            const int bit = j * 3;
+            const int byte = bit / 8;
+            const int shift = bit % 8;
+            y[i].qs[byte] |= idx << shift;
+            if (shift > 5) {
+                y[i].qs[byte + 1] |= idx >> (8 - shift);
+            }
+        }
+    }
+    #undef TQ3_MAX_BLOCKS_PER_ROW
+}
+
+size_t quantize_tq3_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void)quant_weights;
+    const size_t row_size = ggml_row_size(GGML_TYPE_TQ3_0, n_per_row);
+    char * d = (char *)dst;
+    for (int64_t r = 0; r < nrow; ++r) {
+        quantize_row_tq3_0_ref(src + r * n_per_row, (block_tq3_0 *)(d + r * row_size), n_per_row);
+    }
+    return nrow * row_size;
+}
+
+void dequantize_row_tq3_0(const block_tq3_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ3_0 == 0);
+    const int64_t nb = k / QK_TQ3_0;
+
+#if defined(__ARM_NEON)
+    static const int8_t tq3_signs_i8_dq[32] = {
+        1,-1, 1, 1,-1,-1, 1,-1, 1, 1,-1, 1,-1, 1,-1,-1,
+        1,-1,-1, 1, 1,-1, 1,-1,-1, 1, 1, 1,-1,-1, 1,-1
+    };
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        uint32_t w0, w1, w2;
+        memcpy(&w0, x[i].qs + 0, 4);
+        memcpy(&w1, x[i].qs + 4, 4);
+        memcpy(&w2, x[i].qs + 8, 4);
+
+        float r[32];
+        r[0]  = tq3_centroids[ w0        & 7];
+        r[1]  = tq3_centroids[(w0 >>  3) & 7];
+        r[2]  = tq3_centroids[(w0 >>  6) & 7];
+        r[3]  = tq3_centroids[(w0 >>  9) & 7];
+        r[4]  = tq3_centroids[(w0 >> 12) & 7];
+        r[5]  = tq3_centroids[(w0 >> 15) & 7];
+        r[6]  = tq3_centroids[(w0 >> 18) & 7];
+        r[7]  = tq3_centroids[(w0 >> 21) & 7];
+        r[8]  = tq3_centroids[(w0 >> 24) & 7];
+        r[9]  = tq3_centroids[(w0 >> 27) & 7];
+        r[10] = tq3_centroids[((w0 >> 30) | ((w1 & 1) << 2)) & 7];
+        r[11] = tq3_centroids[(w1 >>  1) & 7];
+        r[12] = tq3_centroids[(w1 >>  4) & 7];
+        r[13] = tq3_centroids[(w1 >>  7) & 7];
+        r[14] = tq3_centroids[(w1 >> 10) & 7];
+        r[15] = tq3_centroids[(w1 >> 13) & 7];
+        r[16] = tq3_centroids[(w1 >> 16) & 7];
+        r[17] = tq3_centroids[(w1 >> 19) & 7];
+        r[18] = tq3_centroids[(w1 >> 22) & 7];
+        r[19] = tq3_centroids[(w1 >> 25) & 7];
+        r[20] = tq3_centroids[(w1 >> 28) & 7];
+        r[21] = tq3_centroids[((w1 >> 31) | ((w2 & 3) << 1)) & 7];
+        r[22] = tq3_centroids[(w2 >>  2) & 7];
+        r[23] = tq3_centroids[(w2 >>  5) & 7];
+        r[24] = tq3_centroids[(w2 >>  8) & 7];
+        r[25] = tq3_centroids[(w2 >> 11) & 7];
+        r[26] = tq3_centroids[(w2 >> 14) & 7];
+        r[27] = tq3_centroids[(w2 >> 17) & 7];
+        r[28] = tq3_centroids[(w2 >> 20) & 7];
+        r[29] = tq3_centroids[(w2 >> 23) & 7];
+        r[30] = tq3_centroids[(w2 >> 26) & 7];
+        r[31] = tq3_centroids[(w2 >> 29) & 7];
+
+        float32x4_t a0 = vld1q_f32(r +  0);
+        float32x4_t a1 = vld1q_f32(r +  4);
+        float32x4_t a2 = vld1q_f32(r +  8);
+        float32x4_t a3 = vld1q_f32(r + 12);
+        float32x4_t a4 = vld1q_f32(r + 16);
+        float32x4_t a5 = vld1q_f32(r + 20);
+        float32x4_t a6 = vld1q_f32(r + 24);
+        float32x4_t a7 = vld1q_f32(r + 28);
+
+        // WHT inverse butterfly (same butterfly, post-process with signs + inv_sqrt_32*d)
+        #define WHT_STAGE1(va) { \
+            float32x4x2_t t = vuzpq_f32(va, va); \
+            float32x4_t e = t.val[0]; \
+            float32x4_t o = t.val[1]; \
+            float32x4_t sum = vaddq_f32(e, o); \
+            float32x4_t dif = vsubq_f32(e, o); \
+            float32x4x2_t zp = vzipq_f32(sum, dif); \
+            va = zp.val[0]; \
+        }
+        WHT_STAGE1(a0); WHT_STAGE1(a1); WHT_STAGE1(a2); WHT_STAGE1(a3);
+        WHT_STAGE1(a4); WHT_STAGE1(a5); WHT_STAGE1(a6); WHT_STAGE1(a7);
+        #undef WHT_STAGE1
+
+        #define WHT_STAGE2(va) { \
+            float32x2_t lo = vget_low_f32(va); \
+            float32x2_t hi = vget_high_f32(va); \
+            float32x2_t s2 = vadd_f32(lo, hi); \
+            float32x2_t d2 = vsub_f32(lo, hi); \
+            va = vcombine_f32(s2, d2); \
+        }
+        WHT_STAGE2(a0); WHT_STAGE2(a1); WHT_STAGE2(a2); WHT_STAGE2(a3);
+        WHT_STAGE2(a4); WHT_STAGE2(a5); WHT_STAGE2(a6); WHT_STAGE2(a7);
+        #undef WHT_STAGE2
+
+        float32x4_t b0 = vaddq_f32(a0, a1);
+        float32x4_t b1 = vaddq_f32(a2, a3);
+        float32x4_t b2 = vaddq_f32(a4, a5);
+        float32x4_t b3 = vaddq_f32(a6, a7);
+        float32x4_t b4 = vsubq_f32(a0, a1);
+        float32x4_t b5 = vsubq_f32(a2, a3);
+        float32x4_t b6 = vsubq_f32(a4, a5);
+        float32x4_t b7 = vsubq_f32(a6, a7);
+
+        float32x4_t c0 = vaddq_f32(b0, b1);
+        float32x4_t c1 = vaddq_f32(b2, b3);
+        float32x4_t c2 = vaddq_f32(b4, b5);
+        float32x4_t c3 = vaddq_f32(b6, b7);
+        float32x4_t c4 = vsubq_f32(b0, b1);
+        float32x4_t c5 = vsubq_f32(b2, b3);
+        float32x4_t c6 = vsubq_f32(b4, b5);
+        float32x4_t c7 = vsubq_f32(b6, b7);
+
+        float32x4_t e0 = vaddq_f32(c0, c1);
+        float32x4_t e1 = vaddq_f32(c2, c3);
+        float32x4_t e2 = vaddq_f32(c4, c5);
+        float32x4_t e3 = vaddq_f32(c6, c7);
+        float32x4_t e4 = vsubq_f32(c0, c1);
+        float32x4_t e5 = vsubq_f32(c2, c3);
+        float32x4_t e6 = vsubq_f32(c4, c5);
+        float32x4_t e7 = vsubq_f32(c6, c7);
+
+        // Signs: widen int8ΓåÆfloat32 quickly
+        int8x16_t sg0 = vld1q_s8(tq3_signs_i8_dq + 0);
+        int8x16_t sg1 = vld1q_s8(tq3_signs_i8_dq + 16);
+        int16x8_t sg0_lo = vmovl_s8(vget_low_s8(sg0));
+        int16x8_t sg0_hi = vmovl_s8(vget_high_s8(sg0));
+        int16x8_t sg1_lo = vmovl_s8(vget_low_s8(sg1));
+        int16x8_t sg1_hi = vmovl_s8(vget_high_s8(sg1));
+        float32x4_t sf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16 (sg0_lo)));
+        float32x4_t sf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sg0_lo)));
+        float32x4_t sf2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16 (sg0_hi)));
+        float32x4_t sf3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sg0_hi)));
+        float32x4_t sf4 = vcvtq_f32_s32(vmovl_s16(vget_low_s16 (sg1_lo)));
+        float32x4_t sf5 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sg1_lo)));
+        float32x4_t sf6 = vcvtq_f32_s32(vmovl_s16(vget_low_s16 (sg1_hi)));
+        float32x4_t sf7 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sg1_hi)));
+
+        const float scale = 0.17677669529663688f * d;
+        float32x4_t scv = vdupq_n_f32(scale);
+
+        vst1q_f32(y + i*32 +  0, vmulq_f32(vmulq_f32(e0, sf0), scv));
+        vst1q_f32(y + i*32 +  4, vmulq_f32(vmulq_f32(e1, sf1), scv));
+        vst1q_f32(y + i*32 +  8, vmulq_f32(vmulq_f32(e2, sf2), scv));
+        vst1q_f32(y + i*32 + 12, vmulq_f32(vmulq_f32(e3, sf3), scv));
+        vst1q_f32(y + i*32 + 16, vmulq_f32(vmulq_f32(e4, sf4), scv));
+        vst1q_f32(y + i*32 + 20, vmulq_f32(vmulq_f32(e5, sf5), scv));
+        vst1q_f32(y + i*32 + 24, vmulq_f32(vmulq_f32(e6, sf6), scv));
+        vst1q_f32(y + i*32 + 28, vmulq_f32(vmulq_f32(e7, sf7), scv));
+    }
+#elif defined(__AVX2__)
+    // AVX2 dequant: unpack centroids + scalar butterfly (auto-vectorized by compiler)
+    // + AVX2 multiplication by signs*inv_sqrt_32*d to write output.
+    static const float tq3_signs_f32[32] __attribute__((aligned(32))) = {
+         1.0f,-1.0f, 1.0f, 1.0f,-1.0f,-1.0f, 1.0f,-1.0f,
+         1.0f, 1.0f,-1.0f, 1.0f,-1.0f, 1.0f,-1.0f,-1.0f,
+         1.0f,-1.0f,-1.0f, 1.0f, 1.0f,-1.0f, 1.0f,-1.0f,
+        -1.0f, 1.0f, 1.0f, 1.0f,-1.0f,-1.0f, 1.0f,-1.0f
+    };
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        uint32_t w0, w1, w2;
+        memcpy(&w0, x[i].qs + 0, 4);
+        memcpy(&w1, x[i].qs + 4, 4);
+        memcpy(&w2, x[i].qs + 8, 4);
+
+        float r[32] __attribute__((aligned(32)));
+        r[0]  = tq3_centroids[ w0        & 7];
+        r[1]  = tq3_centroids[(w0 >>  3) & 7];
+        r[2]  = tq3_centroids[(w0 >>  6) & 7];
+        r[3]  = tq3_centroids[(w0 >>  9) & 7];
+        r[4]  = tq3_centroids[(w0 >> 12) & 7];
+        r[5]  = tq3_centroids[(w0 >> 15) & 7];
+        r[6]  = tq3_centroids[(w0 >> 18) & 7];
+        r[7]  = tq3_centroids[(w0 >> 21) & 7];
+        r[8]  = tq3_centroids[(w0 >> 24) & 7];
+        r[9]  = tq3_centroids[(w0 >> 27) & 7];
+        r[10] = tq3_centroids[((w0 >> 30) | ((w1 & 1) << 2)) & 7];
+        r[11] = tq3_centroids[(w1 >>  1) & 7];
+        r[12] = tq3_centroids[(w1 >>  4) & 7];
+        r[13] = tq3_centroids[(w1 >>  7) & 7];
+        r[14] = tq3_centroids[(w1 >> 10) & 7];
+        r[15] = tq3_centroids[(w1 >> 13) & 7];
+        r[16] = tq3_centroids[(w1 >> 16) & 7];
+        r[17] = tq3_centroids[(w1 >> 19) & 7];
+        r[18] = tq3_centroids[(w1 >> 22) & 7];
+        r[19] = tq3_centroids[(w1 >> 25) & 7];
+        r[20] = tq3_centroids[(w1 >> 28) & 7];
+        r[21] = tq3_centroids[((w1 >> 31) | ((w2 & 3) << 1)) & 7];
+        r[22] = tq3_centroids[(w2 >>  2) & 7];
+        r[23] = tq3_centroids[(w2 >>  5) & 7];
+        r[24] = tq3_centroids[(w2 >>  8) & 7];
+        r[25] = tq3_centroids[(w2 >> 11) & 7];
+        r[26] = tq3_centroids[(w2 >> 14) & 7];
+        r[27] = tq3_centroids[(w2 >> 17) & 7];
+        r[28] = tq3_centroids[(w2 >> 20) & 7];
+        r[29] = tq3_centroids[(w2 >> 23) & 7];
+        r[30] = tq3_centroids[(w2 >> 26) & 7];
+        r[31] = tq3_centroids[(w2 >> 29) & 7];
+
+        // Butterfly (scalar ΓÇö compiler auto-vectorizes the add/sub pairs)
+        for (int step = 1; step < 32; step <<= 1) {
+            for (int ii = 0; ii < 32; ii += step * 2) {
+                for (int j = ii; j < ii + step; ++j) {
+                    const float a = r[j];
+                    const float b = r[j + step];
+                    r[j] = a + b;
+                    r[j + step] = a - b;
+                }
+            }
+        }
+
+        // Vectorized signs + scale + store
+        const float scale = 0.17677669529663688f * d;
+        const __m256 scv = _mm256_set1_ps(scale);
+
+        const __m256 r0 = _mm256_load_ps(r +  0);
+        const __m256 r1 = _mm256_load_ps(r +  8);
+        const __m256 r2 = _mm256_load_ps(r + 16);
+        const __m256 r3 = _mm256_load_ps(r + 24);
+        const __m256 s0 = _mm256_load_ps(tq3_signs_f32 +  0);
+        const __m256 s1 = _mm256_load_ps(tq3_signs_f32 +  8);
+        const __m256 s2 = _mm256_load_ps(tq3_signs_f32 + 16);
+        const __m256 s3 = _mm256_load_ps(tq3_signs_f32 + 24);
+
+        _mm256_storeu_ps(y + i*32 +  0, _mm256_mul_ps(_mm256_mul_ps(r0, s0), scv));
+        _mm256_storeu_ps(y + i*32 +  8, _mm256_mul_ps(_mm256_mul_ps(r1, s1), scv));
+        _mm256_storeu_ps(y + i*32 + 16, _mm256_mul_ps(_mm256_mul_ps(r2, s2), scv));
+        _mm256_storeu_ps(y + i*32 + 24, _mm256_mul_ps(_mm256_mul_ps(r3, s3), scv));
+    }
+#else
+    for (int64_t i = 0; i < nb; ++i) {
+        float rotated[QK_TQ3_0];
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        for (int j = 0; j < QK_TQ3_0; ++j) {
+            const int bit = j * 3;
+            const int byte = bit / 8;
+            const int shift = bit % 8;
+            uint8_t idx = (x[i].qs[byte] >> shift) & 0x7;
+            if (shift > 5) {
+                idx |= (x[i].qs[byte + 1] << (8 - shift)) & 0x7;
+            }
+            rotated[j] = tq3_centroids[idx] * d;
+        }
+
+        tq3_wht32(rotated, true);
+        for (int j = 0; j < QK_TQ3_0; ++j) {
+            y[i*QK_TQ3_0 + j] = rotated[j];
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// TQ4_0: 4-bit Lloyd-Max + 1-bit QJL residual
+// ============================================================================
+
+// 16-level Lloyd-Max optimal codebook for standard Gaussian (computed by fixed-point iteration).
+// MSE Γëê 0.00950 (vs 0.03455 for 8-level TQ3_0, 3.63x reduction).
+static const float tq4_centroids[16] = {
+    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
+     0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f
+};
+static const float tq4_boundaries[15] = {
+    -2.4008f, -1.8435f, -1.4371f, -1.0993f, -0.7995f, -0.5224f, -0.2582f, 0.0f,
+     0.2582f,  0.5224f,  0.7995f,  1.0993f,  1.4371f,  1.8435f,  2.4008f
+};
+// Reuse TQ3_0 sign pattern for WHT-A (main rotation)
+#define tq4_signs_A tq3_signs
+// Independent sign pattern for WHT-B (QJL projection) ΓÇö fixed randomly but deterministic
+static const float tq4_signs_B[32] = {
+    -1, 1,-1, 1, 1,-1,-1, 1, 1, 1,-1,-1, 1,-1, 1,-1,
+    -1,-1, 1,-1, 1,-1, 1, 1,-1, 1,-1, 1,-1,-1,-1, 1
+};
+static const float tq4_centroid_rms = 1.3400f; // sqrt of centroid variance weighted by Gaussian PMF
+
+// Hadamard-Walsh transform on 32 floats with configurable sign pattern.
+// Forward: signs applied first, then butterfly (5 stages), then scale by 1/ΓêÜ32.
+// Inverse: butterfly (self-inverse), then scale, then signs.
+// Fully unrolled ΓÇö compiler vectorizes butterfly stages cleanly.
+static inline void tq4_wht32(float * GGML_RESTRICT x, const float * GGML_RESTRICT signs, bool inverse) {
+    if (!inverse) {
+        for (int i = 0; i < 32; ++i) x[i] *= signs[i];
+    }
+    // Stage 1 (step=1): 16 butterflies on adjacent pairs
+    for (int i = 0; i < 32; i += 2) {
+        const float a = x[i], b = x[i+1];
+        x[i] = a + b; x[i+1] = a - b;
+    }
+    // Stage 2 (step=2): 8 butterflies on stride-2 pairs within groups of 4
+    for (int i = 0; i < 32; i += 4) {
+        const float a0 = x[i], b0 = x[i+2];
+        const float a1 = x[i+1], b1 = x[i+3];
+        x[i] = a0 + b0; x[i+2] = a0 - b0;
+        x[i+1] = a1 + b1; x[i+3] = a1 - b1;
+    }
+    // Stage 3 (step=4): within groups of 8
+    for (int i = 0; i < 32; i += 8) {
+        for (int j = 0; j < 4; ++j) {
+            const float a = x[i+j], b = x[i+j+4];
+            x[i+j] = a + b; x[i+j+4] = a - b;
+        }
+    }
+    // Stage 4 (step=8): within groups of 16 ΓÇö pure 8-wide SIMD friendly
+    for (int i = 0; i < 32; i += 16) {
+        for (int j = 0; j < 8; ++j) {
+            const float a = x[i+j], b = x[i+j+8];
+            x[i+j] = a + b; x[i+j+8] = a - b;
+        }
+    }
+    // Stage 5 (step=16): single SIMD-wide pass across halves
+    for (int j = 0; j < 16; ++j) {
+        const float a = x[j], b = x[j+16];
+        x[j] = a + b; x[j+16] = a - b;
+    }
+    const float scale = 0.17677669529663688f;
+    for (int i = 0; i < 32; ++i) x[i] *= scale;
+    if (inverse) {
+        for (int i = 0; i < 32; ++i) x[i] *= signs[i];
+    }
+}
+
+static inline uint8_t tq4_quantize_scalar(float v) {
+    // Count boundaries strictly below v ΓåÆ 4-bit index in [0, 15].
+    // Branchless so compiler can SIMD-ify a loop of 8+ values.
+    uint8_t idx = 0;
+    for (int k = 0; k < 15; ++k) {
+        idx += (v > tq4_boundaries[k]);
+    }
+    return idx;
+}
+
+void quantize_row_tq4_0_ref(const float * GGML_RESTRICT x, block_tq4_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ4_0 == 0);
+    const int64_t nb = k / QK_TQ4_0;
+
+    #define TQ4_MAX_BLOCKS_PER_ROW 2048
+    assert(nb <= TQ4_MAX_BLOCKS_PER_ROW);
+
+    float rotated[TQ4_MAX_BLOCKS_PER_ROW][QK_TQ4_0];
+    float row_sumsq = 0.0f;
+
+    // Stage 1: WHT-A (main rotation) on all blocks
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int j = 0; j < QK_TQ4_0; ++j) {
+            rotated[i][j] = x[i*QK_TQ4_0 + j];
+        }
+        tq4_wht32(rotated[i], tq4_signs_A, false);
+        for (int j = 0; j < QK_TQ4_0; ++j) {
+            row_sumsq += rotated[i][j] * rotated[i][j];
+        }
+    }
+
+    // Per-row L2 normalization
+    float d = sqrtf(row_sumsq / (nb * QK_TQ4_0)) / tq4_centroid_rms;
+    if (d <= 0.0f) d = 1e-8f;
+    const float id = 1.0f / d;
+    const ggml_half dh = GGML_FP32_TO_FP16(d);
+
+    for (int64_t i = 0; i < nb; ++i) {
+        // Stage 2: 4-bit Lloyd-Max quantize, compute residual
+        float residual[QK_TQ4_0];
+        uint8_t idx[QK_TQ4_0];
+        float e_sumsq = 0.0f;
+        for (int j = 0; j < QK_TQ4_0; ++j) {
+            const float v = rotated[i][j] * id;
+            idx[j] = tq4_quantize_scalar(v);
+            residual[j] = v - tq4_centroids[idx[j]];
+            e_sumsq += residual[j] * residual[j];
+        }
+
+        // Stage 3: QJL projection of residual via WHT-B (independent sign pattern)
+        // Note: WHT-B is applied to residual already in the d-normalized rotated basis
+        float proj[QK_TQ4_0];
+        for (int j = 0; j < QK_TQ4_0; ++j) proj[j] = residual[j];
+        tq4_wht32(proj, tq4_signs_B, false);
+
+        // residual norm scale: ||e|| / sqrt(32), so dj encodes per-coordinate residual RMS
+        float dj = sqrtf(e_sumsq / QK_TQ4_0);
+        if (dj <= 0.0f) dj = 1e-8f;
+
+        // Stage 4: pack 4-bit indices and 1-bit QJL signs
+        y[i].d = dh;
+        y[i].dj = GGML_FP32_TO_FP16(dj);
+        for (int j = 0; j < QK_TQ4_0; j += 2) {
+            y[i].qs[j/2] = (idx[j] & 0x0F) | ((idx[j+1] & 0x0F) << 4);
+        }
+        memset(y[i].qjl, 0, 4);
+        for (int j = 0; j < QK_TQ4_0; ++j) {
+            if (proj[j] >= 0.0f) {
+                y[i].qjl[j >> 3] |= (uint8_t)(1u << (j & 7));
+            }
+        }
+    }
+    #undef TQ4_MAX_BLOCKS_PER_ROW
+}
+
+size_t quantize_tq4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void)quant_weights;
+    const size_t row_size = ggml_row_size(GGML_TYPE_TQ4_0, n_per_row);
+    char * d = (char *)dst;
+    for (int64_t r = 0; r < nrow; ++r) {
+        quantize_row_tq4_0_ref(src + r * n_per_row, (block_tq4_0 *)(d + r * row_size), n_per_row);
+    }
+    return nrow * row_size;
+}
+
+void dequantize_row_tq4_0(const block_tq4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ4_0 == 0);
+    const int64_t nb = k / QK_TQ4_0;
+
+    // QJL residual reconstruction constant: factor sqrt(pi/2) ┬╖ dj.
+    // After WHT-B inverse: residual per coord = dj * sqrt(pi/2) * (D_B ┬╖ H ┬╖ sign_p)
+    const float sqrt_pi_over_2 = 1.2533141373155001f;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const float dj = GGML_FP16_TO_FP32(x[i].dj);
+
+        // Precompute combined sign-bits for QJL (4 bytes ΓåÆ 32 bits)
+        const uint32_t sign_bits = ((uint32_t)x[i].qjl[0])
+                                 | ((uint32_t)x[i].qjl[1] << 8)
+                                 | ((uint32_t)x[i].qjl[2] << 16)
+                                 | ((uint32_t)x[i].qjl[3] << 24);
+
+        // Centroid lookup: 4-bit indices ΓåÆ centroid values. Multiply by d here.
+        float r[QK_TQ4_0] __attribute__((aligned(32)));
+        for (int j = 0; j < QK_TQ4_0; j += 2) {
+            const uint8_t packed = x[i].qs[j/2];
+            r[j]   = d * tq4_centroids[packed & 0x0F];
+            r[j+1] = d * tq4_centroids[(packed >> 4) & 0x0F];
+        }
+
+        // Build res_scale * sign_p vector (┬▒res_scale) via bit-twiddle.
+        // This pre-scales the residual so that post-WHT-B no extra loop needed.
+        const float res_scale = d * dj * sqrt_pi_over_2;
+        const uint32_t rs_bits_pos = *(const uint32_t*)&res_scale;
+        const uint32_t rs_bits_neg = rs_bits_pos ^ 0x80000000u;
+        float rr[QK_TQ4_0] __attribute__((aligned(32)));
+        for (int j = 0; j < QK_TQ4_0; ++j) {
+            const uint32_t fbits = ((sign_bits >> j) & 1u) ? rs_bits_pos : rs_bits_neg;
+            memcpy(&rr[j], &fbits, sizeof(float));
+        }
+        tq4_wht32(rr, tq4_signs_B, true);
+
+        // Add residual to main reconstruction (simple vectorizable loop).
+        for (int j = 0; j < QK_TQ4_0; ++j) {
+            r[j] += rr[j];
+        }
+
+        // Apply WHT-A inverse to go back to original space, store directly to y.
+        tq4_wht32(r, tq4_signs_A, true);
+        memcpy(y + i*QK_TQ4_0, r, QK_TQ4_0 * sizeof(float));
+    }
 }
 
 void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {

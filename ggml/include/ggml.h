@@ -262,7 +262,9 @@ extern "C" {
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_KITTY   = 44, // one K page per block: 128 tokens x 128 channels, 5248 B
         GGML_TYPE_KITTY_V = 45, // per-token 2-bit V: one affine group per 128 channels
-        GGML_TYPE_COUNT   = 46,
+        GGML_TYPE_TQ3_0   = 46, // TurboQuant 3-bit, WHT-rotated Lloyd-Max
+        GGML_TYPE_TQ4_0   = 47, // TurboQuant 4-bit + 1-bit QJL residual
+        GGML_TYPE_COUNT   = 48,
     };
 
     // [TAG_GGML_PREC]

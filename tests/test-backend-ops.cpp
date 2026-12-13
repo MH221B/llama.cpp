@@ -2866,6 +2866,10 @@ struct test_set_rows : public test_case {
     }
 
     double max_nmse_err() override {
+        if (type_dst == GGML_TYPE_TQ3_0 || type_dst == GGML_TYPE_TQ4_0) {
+            // Both sides run the same quantiser; only the reduction order differs.
+            return 1e-4;
+        }
         if (type_dst == GGML_TYPE_Q2_0 || type_dst == GGML_TYPE_Q4_0 || type_dst == GGML_TYPE_Q4_1 ||
             type_dst == GGML_TYPE_IQ4_NL ||
             type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1 || type_dst == GGML_TYPE_Q8_0) {
@@ -12643,6 +12647,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // TQ scales a whole row, so cover the write path with full row widths.
+    for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        for (ggml_type type : {GGML_TYPE_TQ3_0, GGML_TYPE_TQ4_0}) {
+            for (bool v : {false, true}) {
+                test_cases.emplace_back(new test_set_rows(src_type, type, GGML_TYPE_I64, { 256, 5, 1, 3 }, { 1, 1 }, 1, v));
+                test_cases.emplace_back(new test_set_rows(src_type, type, GGML_TYPE_I64, { 128, 11, 1, 1 }, { 2, 3 }, 7, v));
+                test_cases.emplace_back(new test_set_rows(src_type, type, GGML_TYPE_I32, { 96, 5, 2, 2 }, { 1, 1 }, 4, v));
+            }
+        }
+    }
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
@@ -15293,7 +15307,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int kv : { 1024, 2048, }) {
         for (int hs : { 64, 128, 256, }) {
             for (int nb : { 32, 64, }) {
-                for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+                for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_TQ3_0, GGML_TYPE_TQ4_0, }) {
                     test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
                 }
             }

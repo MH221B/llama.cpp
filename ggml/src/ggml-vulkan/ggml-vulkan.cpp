@@ -1479,6 +1479,11 @@ static vk_fa_type_support ggml_vk_fa_type_support(ggml_type type) {
     case GGML_TYPE_KITTY:
     case GGML_TYPE_KITTY_V:
         return { true, true, false };
+    // TurboQuant decodes to f16 in the CM1 accessor. CM2 loads K directly, so it
+    // stays off like Kitty.
+    case GGML_TYPE_TQ3_0:
+    case GGML_TYPE_TQ4_0:
+        return { true, true, false };
     default:
         return { false, false, false };
     }
@@ -4071,6 +4076,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     SET_ROWS(1, f16, _i32)
     SET_ROWS(1, f16, _i64)
 #undef SET_ROWS
+
+    // TQ scales a whole row rather than a 32-element block, so it has its own shader.
+    ggml_vk_create_pipeline(device, device->pipeline_set_rows_i32[0][GGML_TYPE_TQ3_0], "set_rows_f32_tq3_0_i32", set_rows_f32_tq3_0_i32_len, set_rows_f32_tq3_0_i32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[0][GGML_TYPE_TQ3_0], "set_rows_f32_tq3_0_i64", set_rows_f32_tq3_0_i64_len, set_rows_f32_tq3_0_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_set_rows_i32[1][GGML_TYPE_TQ3_0], "set_rows_f16_tq3_0_i32", set_rows_f16_tq3_0_i32_len, set_rows_f16_tq3_0_i32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_TQ3_0], "set_rows_f16_tq3_0_i64", set_rows_f16_tq3_0_i64_len, set_rows_f16_tq3_0_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_set_rows_i32[0][GGML_TYPE_TQ4_0], "set_rows_f32_tq4_0_i32", set_rows_f32_tq4_0_i32_len, set_rows_f32_tq4_0_i32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[0][GGML_TYPE_TQ4_0], "set_rows_f32_tq4_0_i64", set_rows_f32_tq4_0_i64_len, set_rows_f32_tq4_0_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_set_rows_i32[1][GGML_TYPE_TQ4_0], "set_rows_f16_tq4_0_i32", set_rows_f16_tq4_0_i32_len, set_rows_f16_tq4_0_i32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_TQ4_0], "set_rows_f16_tq4_0_i64", set_rows_f16_tq4_0_i64_len, set_rows_f16_tq4_0_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
 
 
     ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_Q1_0], "cpy_q1_0_f32", cpy_q1_0_f32_len, cpy_q1_0_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_Q1_0), 1, 1}, {}, 1);
@@ -11700,7 +11715,10 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     case GGML_OP_SET_ROWS:
         {
             uint32_t ne = ggml_nelements(src0);
-            if (ggml_is_quantized(dst->type)) {
+            if (dst->type == GGML_TYPE_TQ3_0 || dst->type == GGML_TYPE_TQ4_0) {
+                // one workgroup per row: TQ scales a whole row, not a 32-element block
+                ne = CEIL_DIV(ne, (uint32_t) src0->ne[0]);
+            } else if (ggml_is_quantized(dst->type)) {
                 // quants run 32 threads each doing QUANT_K elements
                 ne = CEIL_DIV(ne, 32 * ggml_blck_size(dst->type));
             } else {
@@ -12963,7 +12981,7 @@ void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const g
         (uint32_t)src1->ne[0], (uint32_t)src1->ne[1], (uint32_t)src1->ne[2],(uint32_t)src1->ne[3], (uint32_t)src1->nb[0] / src1_type_size, (uint32_t)src1->nb[1] / src1_type_size, (uint32_t)src1->nb[2] / src1_type_size, (uint32_t)src1->nb[3] / src1_type_size,
         (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2],(uint32_t) dst->ne[3], (uint32_t) dst->nb[0] /  dst_type_size, (uint32_t) dst->nb[1] /  dst_type_size, (uint32_t) dst->nb[2] /  dst_type_size, (uint32_t) dst->nb[3] /  dst_type_size,
         0,
-        0.0f, 0.0f, 0,
+        0.0f, 0.0f, (dst->type == GGML_TYPE_TQ3_0 || dst->type == GGML_TYPE_TQ4_0) ? (int32_t) src0->ne[0] : 0,
     });
 }
 
@@ -18040,6 +18058,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_TQ3_0:
+                    case GGML_TYPE_TQ4_0:
                         return true;
                     default:
                         return false;
@@ -18133,6 +18153,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     (op->src[1]->type != GGML_TYPE_I32 && op->src[1]->type != GGML_TYPE_I64)) {
                     return false;
                 }
+                if ((op->type == GGML_TYPE_TQ3_0 || op->type == GGML_TYPE_TQ4_0) &&
+                    (op->src[0]->ne[0] % 32 != 0 ||
+                     (op->type == GGML_TYPE_TQ3_0 && op->src[0]->ne[0] > 32 * 32))) {
+                    // TQ scales a whole row; TQ3 falls back to per-block above 1024 elements
+                    return false;
+                }
                 switch (op->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
@@ -18145,6 +18171,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
                     case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_TQ3_0:
+                    case GGML_TYPE_TQ4_0:
                         return true;
                     default:
                         return false;

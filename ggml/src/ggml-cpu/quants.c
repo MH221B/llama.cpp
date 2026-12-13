@@ -121,6 +121,675 @@ void quantize_row_tq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, 
     quantize_row_tq2_0_ref(x, y, k);
 }
 
+void quantize_row_tq3_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    assert(k % QK_TQ3_0 == 0);
+    block_tq3_0 * GGML_RESTRICT y = vy;
+    quantize_row_tq3_0_ref(x, y, k);
+}
+
+// Optimized vec_dot: WHT is orthogonal, so dot(WHT_inv(a), b) == dot(a, WHT(b))
+// Instead of dequantizing TQ3 (expensive WHT inverse), we WHT-forward the q8 side
+// and dot directly with scaled centroids. This avoids the 80-op butterfly on the hot path.
+//
+// Actually even simpler: inline dequant + fuse dot. The WHT inverse on 32 floats
+// followed by dot with 32 ints is equivalent to: dot the centroid-scaled rotated
+// values with the WHT-forward of the q8 values. But the WHT of q8 is equally expensive.
+//
+// Best approach for CPU: just inline everything, avoid function call, unroll bit extract.
+
+static const float tq3_centroids_dot[8] = {-2.1519f, -1.3439f, -0.7560f, -0.2451f, 0.2451f, 0.7560f, 1.3439f, 2.1519f};
+static const float tq3_signs_dot[32] = {1,-1,1,1,-1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,1,-1,-1,1,1,-1,1,-1,-1,1,1,1,-1,-1,1,-1};
+
+// Precomputed: signs * inv_sqrt_32 so we can fold into one multiply in the dot
+static const float tq3_signs_scaled[32] = {
+     0.17677669529663688f, -0.17677669529663688f,  0.17677669529663688f,  0.17677669529663688f,
+    -0.17677669529663688f, -0.17677669529663688f,  0.17677669529663688f, -0.17677669529663688f,
+     0.17677669529663688f,  0.17677669529663688f, -0.17677669529663688f,  0.17677669529663688f,
+    -0.17677669529663688f,  0.17677669529663688f, -0.17677669529663688f, -0.17677669529663688f,
+     0.17677669529663688f, -0.17677669529663688f, -0.17677669529663688f,  0.17677669529663688f,
+     0.17677669529663688f, -0.17677669529663688f,  0.17677669529663688f, -0.17677669529663688f,
+    -0.17677669529663688f,  0.17677669529663688f,  0.17677669529663688f,  0.17677669529663688f,
+    -0.17677669529663688f, -0.17677669529663688f,  0.17677669529663688f, -0.17677669529663688f
+};
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+void ggml_vec_dot_tq3_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+
+    const block_tq3_0 * GGML_RESTRICT x = vx;
+    const block_q8_0  * GGML_RESTRICT y = vy;
+    const int nb = n / QK_TQ3_0;
+
+#if defined(__AVX2__)
+    // AVX2 path: math identity dot(dequant(q), y*d8) = inv_sqrt_32┬╖d┬╖d8 ┬╖ dot(centroids, butterfly(signs┬╖y))
+    //
+    // We use a hybrid approach:
+    //  1) int8 sign-mul via _mm256_sign_epi8 (fast)
+    //  2) Widen int8 ΓåÆ 4x __m256 floats via cvtepi8_epi16 + cvtepi32_ps
+    //  3) Scalar butterfly on floats (5 stages, 80 ops total) ΓÇö exactly matches
+    //     the scalar reference ordering, so we're guaranteed correct positions.
+    //  4) Vectorized centroid multiply + horizontal-accumulating FMA
+    //
+    // The scalar butterfly here is cheap compared to the int8 widening and the
+    // FMA chain. Trying to vectorize the butterfly with permutes required
+    // careful pair-ordering gymnastics; the scalar version is obviously correct
+    // and the compiler should still auto-vectorize the simple add/sub pairs.
+    static const int8_t tq3_signs_i8[32] __attribute__((aligned(32))) = {
+        1,-1, 1, 1,-1,-1, 1,-1, 1, 1,-1, 1,-1, 1,-1,-1,
+        1,-1,-1, 1, 1,-1, 1,-1,-1, 1, 1, 1,-1,-1, 1,-1
+    };
+
+    __m256 acc = _mm256_setzero_ps();
+    const __m256i sg = _mm256_load_si256((const __m256i *)tq3_signs_i8);
+
+    for (int i = 0; i < nb; ++i) {
+        const float d  = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float d8 = GGML_CPU_FP16_TO_FP32(y[i].d);
+
+        // 1. Load q8 int8s, apply signs
+        const __m256i y_i8 = _mm256_loadu_si256((const __m256i *)y[i].qs);
+        const __m256i sy_i8 = _mm256_sign_epi8(y_i8, sg);
+
+        // 2. Widen int8 ΓåÆ 4x __m256 floats (32 values)
+        const __m256i lo16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(sy_i8));
+        const __m256i hi16 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(sy_i8, 1));
+
+        float sy[32] __attribute__((aligned(32)));
+        _mm256_store_ps(sy +  0, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(lo16))));
+        _mm256_store_ps(sy +  8, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(lo16, 1))));
+        _mm256_store_ps(sy + 16, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(hi16))));
+        _mm256_store_ps(sy + 24, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(hi16, 1))));
+
+        // 3. Scalar butterfly ΓÇö 5 stages, exactly matches scalar reference
+        for (int step = 1; step < 32; step <<= 1) {
+            for (int ii = 0; ii < 32; ii += step * 2) {
+                for (int j = ii; j < ii + step; ++j) {
+                    const float a = sy[j];
+                    const float b = sy[j + step];
+                    sy[j] = a + b;
+                    sy[j + step] = a - b;
+                }
+            }
+        }
+
+        // 4. Unpack centroids (no scale; d and d8 fold into final)
+        const uint8_t * qs = x[i].qs;
+        uint32_t w0, w1, w2;
+        memcpy(&w0, qs + 0, 4);
+        memcpy(&w1, qs + 4, 4);
+        memcpy(&w2, qs + 8, 4);
+
+        float r[32] __attribute__((aligned(32)));
+        r[0]  = tq3_centroids_dot[ w0        & 7];
+        r[1]  = tq3_centroids_dot[(w0 >>  3) & 7];
+        r[2]  = tq3_centroids_dot[(w0 >>  6) & 7];
+        r[3]  = tq3_centroids_dot[(w0 >>  9) & 7];
+        r[4]  = tq3_centroids_dot[(w0 >> 12) & 7];
+        r[5]  = tq3_centroids_dot[(w0 >> 15) & 7];
+        r[6]  = tq3_centroids_dot[(w0 >> 18) & 7];
+        r[7]  = tq3_centroids_dot[(w0 >> 21) & 7];
+        r[8]  = tq3_centroids_dot[(w0 >> 24) & 7];
+        r[9]  = tq3_centroids_dot[(w0 >> 27) & 7];
+        r[10] = tq3_centroids_dot[((w0 >> 30) | ((w1 & 1) << 2)) & 7];
+        r[11] = tq3_centroids_dot[(w1 >>  1) & 7];
+        r[12] = tq3_centroids_dot[(w1 >>  4) & 7];
+        r[13] = tq3_centroids_dot[(w1 >>  7) & 7];
+        r[14] = tq3_centroids_dot[(w1 >> 10) & 7];
+        r[15] = tq3_centroids_dot[(w1 >> 13) & 7];
+        r[16] = tq3_centroids_dot[(w1 >> 16) & 7];
+        r[17] = tq3_centroids_dot[(w1 >> 19) & 7];
+        r[18] = tq3_centroids_dot[(w1 >> 22) & 7];
+        r[19] = tq3_centroids_dot[(w1 >> 25) & 7];
+        r[20] = tq3_centroids_dot[(w1 >> 28) & 7];
+        r[21] = tq3_centroids_dot[((w1 >> 31) | ((w2 & 3) << 1)) & 7];
+        r[22] = tq3_centroids_dot[(w2 >>  2) & 7];
+        r[23] = tq3_centroids_dot[(w2 >>  5) & 7];
+        r[24] = tq3_centroids_dot[(w2 >>  8) & 7];
+        r[25] = tq3_centroids_dot[(w2 >> 11) & 7];
+        r[26] = tq3_centroids_dot[(w2 >> 14) & 7];
+        r[27] = tq3_centroids_dot[(w2 >> 17) & 7];
+        r[28] = tq3_centroids_dot[(w2 >> 20) & 7];
+        r[29] = tq3_centroids_dot[(w2 >> 23) & 7];
+        r[30] = tq3_centroids_dot[(w2 >> 26) & 7];
+        r[31] = tq3_centroids_dot[(w2 >> 29) & 7];
+
+        // 5. Vectorized dot: 4├ù FMAs of 8-wide vectors
+        const __m256 cv0 = _mm256_load_ps(r +  0);
+        const __m256 cv1 = _mm256_load_ps(r +  8);
+        const __m256 cv2 = _mm256_load_ps(r + 16);
+        const __m256 cv3 = _mm256_load_ps(r + 24);
+        const __m256 sv0 = _mm256_load_ps(sy +  0);
+        const __m256 sv1 = _mm256_load_ps(sy +  8);
+        const __m256 sv2 = _mm256_load_ps(sy + 16);
+        const __m256 sv3 = _mm256_load_ps(sy + 24);
+
+        __m256 dot = _mm256_mul_ps(cv0, sv0);
+        dot = _mm256_fmadd_ps(cv1, sv1, dot);
+        dot = _mm256_fmadd_ps(cv2, sv2, dot);
+        dot = _mm256_fmadd_ps(cv3, sv3, dot);
+
+        const float scale = 0.17677669529663688f * d * d8;
+        const __m256 scv = _mm256_set1_ps(scale);
+        acc = _mm256_fmadd_ps(dot, scv, acc);
+    }
+
+    // Horizontal sum
+    __m128 hi4 = _mm256_extractf128_ps(acc, 1);
+    __m128 lo4 = _mm256_castps256_ps128(acc);
+    __m128 s4 = _mm_add_ps(lo4, hi4);
+    __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 0x55));
+    *s = _mm_cvtss_f32(s1);
+#elif defined(__AVX2__) && 0  // disabled: WIP AVX2 path had a butterfly sign bug; falls through to scalar
+    // Same math identity as NEON path:
+    //   dot(dequant(q), y*d8) = inv_sqrt_32 * d * d8 * dot(centroids, butterfly(signs┬╖y))
+    // Butterfly runs on q8 side (int8 sign-mul ΓåÆ widen to float ΓåÆ 5-stage butterfly).
+    // Centroid side is just a scalar lookup per value + float FMA.
+    static const int8_t tq3_signs_i8[32] __attribute__((aligned(32))) = {
+        1,-1, 1, 1,-1,-1, 1,-1, 1, 1,-1, 1,-1, 1,-1,-1,
+        1,-1,-1, 1, 1,-1, 1,-1,-1, 1, 1, 1,-1,-1, 1,-1
+    };
+
+    __m256 acc = _mm256_setzero_ps();
+    const __m256i sg = _mm256_load_si256((const __m256i *)tq3_signs_i8);
+
+    for (int i = 0; i < nb; ++i) {
+        const float d  = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float d8 = GGML_CPU_FP16_TO_FP32(y[i].d);
+
+        // Load q8 (32 int8s), multiply by signs
+        const __m256i y_i8 = _mm256_loadu_si256((const __m256i *)y[i].qs);
+        const __m256i sy_i8 = _mm256_sign_epi8(y_i8, sg);
+
+        // Widen to int16 halves, then to int32, then to float32
+        // Low 16 bytes ΓåÆ int16 x 16
+        const __m256i sy_lo_i16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(sy_i8));
+        const __m256i sy_hi_i16 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(sy_i8, 1));
+
+        // Each half: 16 int16s ΓåÆ split into 4x __m256 of 8 floats
+        // Lower 8 int16s of sy_lo
+        __m256 a0 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(sy_lo_i16)));
+        __m256 a1 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(sy_lo_i16, 1)));
+        __m256 a2 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(sy_hi_i16)));
+        __m256 a3 = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(sy_hi_i16, 1)));
+        // a0..a3 each hold 8 floats; together 32 values = full block
+
+        // WHT butterfly on 32 floats (5 stages)
+        // Stage 1 (step=1): within each 8-lane vec, pairs of (even,odd) ΓåÆ (e+o, e-o)
+        // Stage 2 (step=2): within each 8-lane vec, pairs of 2 (lo2+hi2, lo2-hi2)
+        // Stage 3 (step=4): within each 8-lane vec, lo4+hi4, lo4-hi4
+        // Stage 4 (step=8): between vectors (a0+a1, a2+a3, a0-a1, a2-a3)
+        // Stage 5 (step=16): between pairs of vectors
+
+        // Stage 1 (step=1): pairs (even,odd) ΓåÆ (e+o, e-o)
+        // For even lanes: want v[even] + v[odd]. For odd lanes: want v[even] - v[odd].
+        // v-perm at even lane = v[even]-v[odd] (wrong, we want +)
+        // v-perm at odd lane  = v[odd]-v[even] (wrong, we want v[even]-v[odd])
+        // So: at even lanes use add; at odd lanes use perm-v (= v[even]-v[odd]).
+        #define WHT_ST1(v) { \
+            __m256 perm = _mm256_permute_ps(v, 0xB1); \
+            __m256 add_ = _mm256_add_ps(v, perm);     /* even lanes: a+b */ \
+            __m256 sub_ = _mm256_sub_ps(perm, v);     /* odd lanes: a-b (perm=a, v=b at odd) */ \
+            v = _mm256_blend_ps(add_, sub_, 0xAA); \
+        }
+        WHT_ST1(a0); WHT_ST1(a1); WHT_ST1(a2); WHT_ST1(a3);
+        #undef WHT_ST1
+
+        // Stage 2 (step=2): pairs of 2 elements, same sign logic
+        // v at lanes 0,1 = (a,b); lanes 2,3 = (c,d). Want (a+c, b+d, a-c, b-d).
+        // swp shuffles to (c,d,a,b,g,h,e,f). At lanes 0,1: add. At lanes 2,3: swp-v = a-c, b-d.
+        #define WHT_ST2(v) { \
+            __m256 swp = _mm256_permute_ps(v, 0x4E); \
+            __m256 add_ = _mm256_add_ps(v, swp); \
+            __m256 sub_ = _mm256_sub_ps(swp, v); \
+            v = _mm256_blend_ps(add_, sub_, 0xCC); \
+        }
+        WHT_ST2(a0); WHT_ST2(a1); WHT_ST2(a2); WHT_ST2(a3);
+        #undef WHT_ST2
+
+        // Stage 3 (step=4): lo4 ┬▒ hi4 within each 8-lane vec
+        // v = [lo4|hi4], swp = [hi4|lo4]. Lanes 0-3: want lo+hi (= v+swp). Lanes 4-7: want lo-hi (= swp-v at those lanes gives hi-lo which is wrong).
+        // Lanes 4-7: want lo-hi; swp[4..7]=lo, v[4..7]=hi, so swp-v = lo-hi Γ£ô
+        #define WHT_ST3(v) { \
+            __m256 swp = _mm256_permute2f128_ps(v, v, 0x01); \
+            __m256 add_ = _mm256_add_ps(v, swp); \
+            __m256 sub_ = _mm256_sub_ps(swp, v); \
+            v = _mm256_blend_ps(add_, sub_, 0xF0); \
+        }
+        WHT_ST3(a0); WHT_ST3(a1); WHT_ST3(a2); WHT_ST3(a3);
+        #undef WHT_ST3
+
+        // Stage 4 (step=8): pair (a0,a1) ΓÇö positions [0..7] with [8..15]; (a2,a3) with [16..23] [24..31]
+        __m256 b0 = _mm256_add_ps(a0, a1); // positions 0..7
+        __m256 b1 = _mm256_sub_ps(a0, a1); // positions 8..15
+        __m256 b2 = _mm256_add_ps(a2, a3); // positions 16..23
+        __m256 b3 = _mm256_sub_ps(a2, a3); // positions 24..31
+
+        // Stage 5 (step=16): pair (b0,b2) and (b1,b3)
+        __m256 yb0 = _mm256_add_ps(b0, b2); // positions 0..7
+        __m256 yb1 = _mm256_add_ps(b1, b3); // positions 8..15
+        __m256 yb2 = _mm256_sub_ps(b0, b2); // positions 16..23
+        __m256 yb3 = _mm256_sub_ps(b1, b3); // positions 24..31
+
+        // Unpack centroids (no scale; d folds into final)
+        const uint8_t * qs = x[i].qs;
+        uint32_t w0, w1, w2;
+        memcpy(&w0, qs + 0, 4);
+        memcpy(&w1, qs + 4, 4);
+        memcpy(&w2, qs + 8, 4);
+
+        float r[32];
+        r[0]  = tq3_centroids_dot[ w0        & 7];
+        r[1]  = tq3_centroids_dot[(w0 >>  3) & 7];
+        r[2]  = tq3_centroids_dot[(w0 >>  6) & 7];
+        r[3]  = tq3_centroids_dot[(w0 >>  9) & 7];
+        r[4]  = tq3_centroids_dot[(w0 >> 12) & 7];
+        r[5]  = tq3_centroids_dot[(w0 >> 15) & 7];
+        r[6]  = tq3_centroids_dot[(w0 >> 18) & 7];
+        r[7]  = tq3_centroids_dot[(w0 >> 21) & 7];
+        r[8]  = tq3_centroids_dot[(w0 >> 24) & 7];
+        r[9]  = tq3_centroids_dot[(w0 >> 27) & 7];
+        r[10] = tq3_centroids_dot[((w0 >> 30) | ((w1 & 1) << 2)) & 7];
+        r[11] = tq3_centroids_dot[(w1 >>  1) & 7];
+        r[12] = tq3_centroids_dot[(w1 >>  4) & 7];
+        r[13] = tq3_centroids_dot[(w1 >>  7) & 7];
+        r[14] = tq3_centroids_dot[(w1 >> 10) & 7];
+        r[15] = tq3_centroids_dot[(w1 >> 13) & 7];
+        r[16] = tq3_centroids_dot[(w1 >> 16) & 7];
+        r[17] = tq3_centroids_dot[(w1 >> 19) & 7];
+        r[18] = tq3_centroids_dot[(w1 >> 22) & 7];
+        r[19] = tq3_centroids_dot[(w1 >> 25) & 7];
+        r[20] = tq3_centroids_dot[(w1 >> 28) & 7];
+        r[21] = tq3_centroids_dot[((w1 >> 31) | ((w2 & 3) << 1)) & 7];
+        r[22] = tq3_centroids_dot[(w2 >>  2) & 7];
+        r[23] = tq3_centroids_dot[(w2 >>  5) & 7];
+        r[24] = tq3_centroids_dot[(w2 >>  8) & 7];
+        r[25] = tq3_centroids_dot[(w2 >> 11) & 7];
+        r[26] = tq3_centroids_dot[(w2 >> 14) & 7];
+        r[27] = tq3_centroids_dot[(w2 >> 17) & 7];
+        r[28] = tq3_centroids_dot[(w2 >> 20) & 7];
+        r[29] = tq3_centroids_dot[(w2 >> 23) & 7];
+        r[30] = tq3_centroids_dot[(w2 >> 26) & 7];
+        r[31] = tq3_centroids_dot[(w2 >> 29) & 7];
+
+        __m256 cv0 = _mm256_loadu_ps(r +  0);
+        __m256 cv1 = _mm256_loadu_ps(r +  8);
+        __m256 cv2 = _mm256_loadu_ps(r + 16);
+        __m256 cv3 = _mm256_loadu_ps(r + 24);
+
+        const float scale = 0.17677669529663688f * d * d8;
+        const __m256 scv = _mm256_set1_ps(scale);
+
+        __m256 dot0 = _mm256_mul_ps(cv0, yb0);
+        dot0 = _mm256_fmadd_ps(cv1, yb1, dot0);
+        dot0 = _mm256_fmadd_ps(cv2, yb2, dot0);
+        dot0 = _mm256_fmadd_ps(cv3, yb3, dot0);
+
+        acc = _mm256_fmadd_ps(dot0, scv, acc);
+    }
+
+    // Horizontal sum of acc
+    __m128 acc_hi = _mm256_extractf128_ps(acc, 1);
+    __m128 acc_lo = _mm256_castps256_ps128(acc);
+    __m128 sum128 = _mm_add_ps(acc_lo, acc_hi);
+    sum128 = _mm_hadd_ps(sum128, sum128);
+    sum128 = _mm_hadd_ps(sum128, sum128);
+    *s = _mm_cvtss_f32(sum128);
+#elif defined(__ARM_NEON)
+    // Key math identity: dot(dequant(q), y*d8)
+    //   = inv_sqrt_32 * d * d8 * dot(signs ┬╖ butterfly(centroids), y)
+    //   = inv_sqrt_32 * d * d8 * dot(centroids, butterfly(signs ┬╖ y))
+    // ΓåÆ butterfly runs on the q8 side (once per block), centroids just get
+    // multiplied and summed. No butterfly on floats per dot.
+
+    float32x4_t acc = vdupq_n_f32(0.0f);
+
+    // Preload signs as int8 vectors for the preconditioning
+    static const int8_t tq3_signs_i8[32] = {
+        1,-1, 1, 1,-1,-1, 1,-1, 1, 1,-1, 1,-1, 1,-1,-1,
+        1,-1,-1, 1, 1,-1, 1,-1,-1, 1, 1, 1,-1,-1, 1,-1
+    };
+    int8x16_t sg0 = vld1q_s8(tq3_signs_i8 + 0);
+    int8x16_t sg1 = vld1q_s8(tq3_signs_i8 + 16);
+
+    for (int i = 0; i < nb; ++i) {
+        const float d  = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float d8 = GGML_CPU_FP16_TO_FP32(y[i].d);
+
+        // --- Step 1: load q8 and apply signs (int8 mul, cheap) ---
+        const int8_t * yq = y[i].qs;
+        int8x16_t y0i = vld1q_s8(yq + 0);
+        int8x16_t y1i = vld1q_s8(yq + 16);
+        int8x16_t sy0 = vmulq_s8(y0i, sg0);
+        int8x16_t sy1 = vmulq_s8(y1i, sg1);
+
+        // Widen to int32 then float for butterfly
+        int16x8_t sy0_lo = vmovl_s8(vget_low_s8(sy0));
+        int16x8_t sy0_hi = vmovl_s8(vget_high_s8(sy0));
+        int16x8_t sy1_lo = vmovl_s8(vget_low_s8(sy1));
+        int16x8_t sy1_hi = vmovl_s8(vget_high_s8(sy1));
+
+        float32x4_t a0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16 (sy0_lo)));
+        float32x4_t a1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sy0_lo)));
+        float32x4_t a2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16 (sy0_hi)));
+        float32x4_t a3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sy0_hi)));
+        float32x4_t a4 = vcvtq_f32_s32(vmovl_s16(vget_low_s16 (sy1_lo)));
+        float32x4_t a5 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sy1_lo)));
+        float32x4_t a6 = vcvtq_f32_s32(vmovl_s16(vget_low_s16 (sy1_hi)));
+        float32x4_t a7 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sy1_hi)));
+
+        // --- Step 2: WHT butterfly on signed-q8 (float) ---
+        #define WHT_STAGE1(va) { \
+            float32x4x2_t t = vuzpq_f32(va, va); \
+            float32x4_t e = t.val[0]; \
+            float32x4_t o = t.val[1]; \
+            float32x4_t sum = vaddq_f32(e, o); \
+            float32x4_t dif = vsubq_f32(e, o); \
+            float32x4x2_t zp = vzipq_f32(sum, dif); \
+            va = zp.val[0]; \
+        }
+        WHT_STAGE1(a0); WHT_STAGE1(a1); WHT_STAGE1(a2); WHT_STAGE1(a3);
+        WHT_STAGE1(a4); WHT_STAGE1(a5); WHT_STAGE1(a6); WHT_STAGE1(a7);
+        #undef WHT_STAGE1
+
+        #define WHT_STAGE2(va) { \
+            float32x2_t lo = vget_low_f32(va); \
+            float32x2_t hi = vget_high_f32(va); \
+            float32x2_t s2 = vadd_f32(lo, hi); \
+            float32x2_t d2 = vsub_f32(lo, hi); \
+            va = vcombine_f32(s2, d2); \
+        }
+        WHT_STAGE2(a0); WHT_STAGE2(a1); WHT_STAGE2(a2); WHT_STAGE2(a3);
+        WHT_STAGE2(a4); WHT_STAGE2(a5); WHT_STAGE2(a6); WHT_STAGE2(a7);
+        #undef WHT_STAGE2
+
+        float32x4_t b0 = vaddq_f32(a0, a1);
+        float32x4_t b1 = vaddq_f32(a2, a3);
+        float32x4_t b2 = vaddq_f32(a4, a5);
+        float32x4_t b3 = vaddq_f32(a6, a7);
+        float32x4_t b4 = vsubq_f32(a0, a1);
+        float32x4_t b5 = vsubq_f32(a2, a3);
+        float32x4_t b6 = vsubq_f32(a4, a5);
+        float32x4_t b7 = vsubq_f32(a6, a7);
+
+        float32x4_t c0 = vaddq_f32(b0, b1);
+        float32x4_t c1 = vaddq_f32(b2, b3);
+        float32x4_t c2 = vaddq_f32(b4, b5);
+        float32x4_t c3 = vaddq_f32(b6, b7);
+        float32x4_t c4 = vsubq_f32(b0, b1);
+        float32x4_t c5 = vsubq_f32(b2, b3);
+        float32x4_t c6 = vsubq_f32(b4, b5);
+        float32x4_t c7 = vsubq_f32(b6, b7);
+
+        float32x4_t yb0 = vaddq_f32(c0, c1);
+        float32x4_t yb1 = vaddq_f32(c2, c3);
+        float32x4_t yb2 = vaddq_f32(c4, c5);
+        float32x4_t yb3 = vaddq_f32(c6, c7);
+        float32x4_t yb4 = vsubq_f32(c0, c1);
+        float32x4_t yb5 = vsubq_f32(c2, c3);
+        float32x4_t yb6 = vsubq_f32(c4, c5);
+        float32x4_t yb7 = vsubq_f32(c6, c7);
+
+        // --- Step 3: unpack centroids (no scale ΓÇö fold d into final) ---
+        const uint8_t * qs = x[i].qs;
+        uint32_t w0, w1, w2;
+        memcpy(&w0, qs + 0, 4);
+        memcpy(&w1, qs + 4, 4);
+        memcpy(&w2, qs + 8, 4);
+
+        float r[32];
+        r[0] = tq3_centroids_dot[ w0        & 7];
+        r[1] = tq3_centroids_dot[(w0 >>  3) & 7];
+        r[2] = tq3_centroids_dot[(w0 >>  6) & 7];
+        r[3] = tq3_centroids_dot[(w0 >>  9) & 7];
+        r[4] = tq3_centroids_dot[(w0 >> 12) & 7];
+        r[5] = tq3_centroids_dot[(w0 >> 15) & 7];
+        r[6] = tq3_centroids_dot[(w0 >> 18) & 7];
+        r[7] = tq3_centroids_dot[(w0 >> 21) & 7];
+        r[8] = tq3_centroids_dot[(w0 >> 24) & 7];
+        r[9] = tq3_centroids_dot[(w0 >> 27) & 7];
+        r[10] = tq3_centroids_dot[((w0 >> 30) | ((w1 & 1) << 2)) & 7];
+        r[11] = tq3_centroids_dot[(w1 >>  1) & 7];
+        r[12] = tq3_centroids_dot[(w1 >>  4) & 7];
+        r[13] = tq3_centroids_dot[(w1 >>  7) & 7];
+        r[14] = tq3_centroids_dot[(w1 >> 10) & 7];
+        r[15] = tq3_centroids_dot[(w1 >> 13) & 7];
+        r[16] = tq3_centroids_dot[(w1 >> 16) & 7];
+        r[17] = tq3_centroids_dot[(w1 >> 19) & 7];
+        r[18] = tq3_centroids_dot[(w1 >> 22) & 7];
+        r[19] = tq3_centroids_dot[(w1 >> 25) & 7];
+        r[20] = tq3_centroids_dot[(w1 >> 28) & 7];
+        r[21] = tq3_centroids_dot[((w1 >> 31) | ((w2 & 3) << 1)) & 7];
+        r[22] = tq3_centroids_dot[(w2 >>  2) & 7];
+        r[23] = tq3_centroids_dot[(w2 >>  5) & 7];
+        r[24] = tq3_centroids_dot[(w2 >>  8) & 7];
+        r[25] = tq3_centroids_dot[(w2 >> 11) & 7];
+        r[26] = tq3_centroids_dot[(w2 >> 14) & 7];
+        r[27] = tq3_centroids_dot[(w2 >> 17) & 7];
+        r[28] = tq3_centroids_dot[(w2 >> 20) & 7];
+        r[29] = tq3_centroids_dot[(w2 >> 23) & 7];
+        r[30] = tq3_centroids_dot[(w2 >> 26) & 7];
+        r[31] = tq3_centroids_dot[(w2 >> 29) & 7];
+
+        float32x4_t cv0 = vld1q_f32(r +  0);
+        float32x4_t cv1 = vld1q_f32(r +  4);
+        float32x4_t cv2 = vld1q_f32(r +  8);
+        float32x4_t cv3 = vld1q_f32(r + 12);
+        float32x4_t cv4 = vld1q_f32(r + 16);
+        float32x4_t cv5 = vld1q_f32(r + 20);
+        float32x4_t cv6 = vld1q_f32(r + 24);
+        float32x4_t cv7 = vld1q_f32(r + 28);
+
+        // --- Step 4: dot(centroids, WHT(signs┬╖y)) into acc ---
+        // All scaling (inv_sqrt_32 * d * d8) folded into one final multiply
+        const float scale = 0.17677669529663688f * d * d8;
+        float32x4_t scv = vdupq_n_f32(scale);
+
+        float32x4_t dot0 = vmulq_f32(cv0, yb0);
+        float32x4_t dot1 = vfmaq_f32(dot0, cv1, yb1);
+        float32x4_t dot2 = vfmaq_f32(dot1, cv2, yb2);
+        float32x4_t dot3 = vfmaq_f32(dot2, cv3, yb3);
+        float32x4_t dot4 = vfmaq_f32(dot3, cv4, yb4);
+        float32x4_t dot5 = vfmaq_f32(dot4, cv5, yb5);
+        float32x4_t dot6 = vfmaq_f32(dot5, cv6, yb6);
+        float32x4_t dot7 = vfmaq_f32(dot6, cv7, yb7);
+
+        acc = vfmaq_f32(acc, dot7, scv);
+    }
+
+    *s = vaddvq_f32(acc);
+#else
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float d  = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float d8 = GGML_CPU_FP16_TO_FP32(y[i].d);
+
+        float rotated[32];
+        const uint8_t * qs = x[i].qs;
+        for (int j = 0; j < 32; ++j) {
+            const int bit = j * 3;
+            const int byte = bit / 8;
+            const int shift = bit % 8;
+            uint8_t idx = (qs[byte] >> shift) & 0x7;
+            if (shift > 5) {
+                idx |= (qs[byte + 1] << (8 - shift)) & 0x7;
+            }
+            rotated[j] = tq3_centroids_dot[idx] * d;
+        }
+
+        for (int step = 1; step < 32; step <<= 1) {
+            for (int ii = 0; ii < 32; ii += step * 2) {
+                for (int j = ii; j < ii + step; ++j) {
+                    const float a = rotated[j];
+                    const float b = rotated[j + step];
+                    rotated[j] = a + b;
+                    rotated[j + step] = a - b;
+                }
+            }
+        }
+
+        const float scale = 0.17677669529663688f * d8;
+        float sumi = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            sumi += rotated[j] * tq3_signs_dot[j] * (float)y[i].qs[j];
+        }
+        sumf += sumi * scale;
+    }
+    *s = sumf;
+#endif
+}
+
+// ============================================================================
+// TQ4_0: 4-bit Lloyd-Max + 1-bit QJL residual
+// ============================================================================
+
+void quantize_row_tq4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    assert(k % QK_TQ4_0 == 0);
+    block_tq4_0 * GGML_RESTRICT y = vy;
+    quantize_row_tq4_0_ref(x, y, k);
+}
+
+// Scalar vec_dot for TQ4_0 x_cache Γïà Q8_0 y.
+// Path: fully dequantize TQ4_0 (including QJL residual reconstruction) then dot with q8 values.
+// This is simple and correct for Stage 1; fused math-identity path is Stage 2.
+static const float tq4_dot_centroids[16] = {
+    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
+     0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f
+};
+static const float tq4_dot_signs_A[32] = {
+    1,-1,1,1,-1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,1,-1,-1,1,1,-1,1,-1,-1,1,1,1,-1,-1,1,-1
+};
+static const float tq4_dot_signs_B[32] = {
+    -1, 1,-1, 1, 1,-1,-1, 1, 1, 1,-1,-1, 1,-1, 1,-1,
+    -1,-1, 1,-1, 1,-1, 1, 1,-1, 1,-1, 1,-1,-1,-1, 1
+};
+
+static inline void tq4_dot_wht32(float * GGML_RESTRICT x, const float * GGML_RESTRICT signs, bool inverse) {
+    if (!inverse) {
+        for (int i = 0; i < 32; ++i) x[i] *= signs[i];
+    }
+    for (int i = 0; i < 32; i += 2) {
+        const float a = x[i], b = x[i+1];
+        x[i] = a + b; x[i+1] = a - b;
+    }
+    for (int i = 0; i < 32; i += 4) {
+        const float a0 = x[i], b0 = x[i+2];
+        const float a1 = x[i+1], b1 = x[i+3];
+        x[i] = a0 + b0; x[i+2] = a0 - b0;
+        x[i+1] = a1 + b1; x[i+3] = a1 - b1;
+    }
+    for (int i = 0; i < 32; i += 8) {
+        for (int j = 0; j < 4; ++j) {
+            const float a = x[i+j], b = x[i+j+4];
+            x[i+j] = a + b; x[i+j+4] = a - b;
+        }
+    }
+    for (int i = 0; i < 32; i += 16) {
+        for (int j = 0; j < 8; ++j) {
+            const float a = x[i+j], b = x[i+j+8];
+            x[i+j] = a + b; x[i+j+8] = a - b;
+        }
+    }
+    for (int j = 0; j < 16; ++j) {
+        const float a = x[j], b = x[j+16];
+        x[j] = a + b; x[j+16] = a - b;
+    }
+    const float scale = 0.17677669529663688f;
+    for (int i = 0; i < 32; ++i) x[i] *= scale;
+    if (inverse) {
+        for (int i = 0; i < 32; ++i) x[i] *= signs[i];
+    }
+}
+
+void ggml_vec_dot_tq4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_TQ4_0 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+
+    const block_tq4_0 * GGML_RESTRICT x = vx;
+    const block_q8_0  * GGML_RESTRICT y = vy;
+
+    const int64_t nb = n / QK_TQ4_0;
+    // WHT is orthonormal with 1/sqrt(32) factor; since we apply it to y,
+    // reconstructing x_hat and dotting with y is equivalent to dotting
+    // x_hat_rotated with y_rotated. Math-identity trick:
+    //   <x_hat, y> = <d┬╖c_q + d┬╖dj┬╖ΓêÜ(╧Ç/2)┬╖WHT_BΓü╗┬╣(sign_p), WHT_AΓü╗┬╣(y_rot_A)>
+    //              = <d┬╖c_q, y_rot_A> + d┬╖dj┬╖ΓêÜ(╧Ç/2)┬╖<sign_p, WHT_B(y_rot_A)┬╖signs_B>
+    // where y_rot_A = WHT_A(y_scaled┬╖signs_AΓü╗┬╣┬╖signs_A) ┬╖ (factors absorb via signs).
+    // We operate entirely on the y_rotated side (1 block), keeping x in raw form.
+    //
+    // Layout of fused dot per block:
+    //   1. Load q8 y values (int8) ΓåÆ float, multiply by d8
+    //   2. Apply WHT-A to get y_rot
+    //   3. Main term: sum_j c_q[j] * y_rot[j]  ΓåÆ multiply by d
+    //   4. Apply WHT-B to y_rot (additional rotation on top) ΓåÆ y_rot_B
+    //   5. Residual term: sum_j sign_p[j] * signs_B[j] * y_rot_B[j] ΓåÆ multiply by d┬╖dj┬╖ΓêÜ(╧Ç/2)
+    //   6. sum of 2 terms
+    const float sqrt_pi_over_2 = 1.2533141373155001f;
+
+    float sumf = 0.0f;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d  = GGML_FP16_TO_FP32(x[i].d);
+        const float dj = GGML_FP16_TO_FP32(x[i].dj);
+        const float d8 = GGML_FP16_TO_FP32(y[i].d);
+
+        // Math-identity derivation:
+        //   Let H = normalized symmetric Hadamard ((1/ΓêÜ32)┬╖H_raw), D_A = diag(signs_A), both symmetric.
+        //   Reference dequant uses WHT_A_inverse on r╠é to get x╠é:
+        //     x╠é = WHT_A_inv(r╠é) = D_A ┬╖ H ┬╖ r╠é
+        //   So <x╠é, y> = (D_A┬╖H┬╖r╠é)^T ┬╖ y = r╠é^T ┬╖ H^T ┬╖ D_A^T ┬╖ y = r╠é^T ┬╖ H ┬╖ D_A ┬╖ y = <r╠é, WHT_A_forward(y, signs_A)>
+        //   (H┬╖D_A┬╖y is the FORWARD transform: signs applied first, then butterfly, then normalize.)
+        // So we apply WHT-A FORWARD to y.
+        float y_rot[32] __attribute__((aligned(32)));
+        for (int j = 0; j < 32; ++j) {
+            y_rot[j] = (float)y[i].qs[j] * d8;
+        }
+        tq4_dot_wht32(y_rot, tq4_dot_signs_A, false);
+
+        // Main term: <d┬╖c_q, y_rot>
+        float sum_main = 0.0f;
+        for (int j = 0; j < 32; j += 2) {
+            const uint8_t packed = x[i].qs[j/2];
+            sum_main += tq4_dot_centroids[packed & 0x0F] * y_rot[j];
+            sum_main += tq4_dot_centroids[(packed >> 4) & 0x0F] * y_rot[j+1];
+        }
+
+        // Residual term: <sign_p, WHT_B_forward_unsigned_normalized(y_rot ΓèÖ signs_B)>
+        //   ├¬ = d┬╖dj┬╖ΓêÜ(╧Ç/2) ┬╖ WHT_BΓü╗┬╣(sign_p) = d┬╖dj┬╖ΓêÜ(╧Ç/2) ┬╖ D_B ┬╖ H ┬╖ sign_p
+        //   <├¬, r_rotated> where r_rotated was d┬╖c_q + ├¬_term, we want <├¬_term, y_rot>
+        //   <D_B┬╖H┬╖sign_p, y_rot> = <sign_p, H^T┬╖D_B^T┬╖y_rot> = <sign_p, H┬╖D_B┬╖y_rot> = <sign_p, WHT_B_forward(y_rot, signs_B)>
+        float yr_B[32] __attribute__((aligned(32)));
+        memcpy(yr_B, y_rot, sizeof(yr_B));
+        tq4_dot_wht32(yr_B, tq4_dot_signs_B, false);
+
+        const uint32_t sign_bits = ((uint32_t)x[i].qjl[0])
+                                 | ((uint32_t)x[i].qjl[1] << 8)
+                                 | ((uint32_t)x[i].qjl[2] << 16)
+                                 | ((uint32_t)x[i].qjl[3] << 24);
+        // Branchless: flip sign bit of yr_B[j] when sign_p bit is 0 (so +1 contributes yr_B, -1 contributes -yr_B).
+        float sum_res = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            uint32_t bits;
+            memcpy(&bits, &yr_B[j], 4);
+            const uint32_t flip = (1u ^ ((sign_bits >> j) & 1u)) << 31;
+            bits ^= flip;
+            float v;
+            memcpy(&v, &bits, 4);
+            sum_res += v;
+        }
+
+        sumf += d * sum_main + d * dj * sqrt_pi_over_2 * sum_res;
+    }
+    *s = sumf;
+}
+
 //===================================== Q8_K ==============================================
 
 void quantize_row_q8_K_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {

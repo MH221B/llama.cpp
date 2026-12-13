@@ -1,0 +1,132 @@
+#version 450
+
+#include "types.glsl"
+#include "generic_binary_head.glsl"
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer TQ_SOURCE { S_TYPE values[]; } source;
+layout(binding = 1) readonly buffer TQ_INDEX { B_TYPE values[]; } indices;
+layout(binding = 2) writeonly buffer TQ_OUTPUT { uint16_t values[]; } output_data;
+
+shared float work[32];
+shared float sums[32];
+shared uint codes[32];
+shared uint projection[32];
+shared float scale;
+shared float inverse_scale;
+shared float residual_scale;
+
+const float signs_a[32] = float[32](1,-1,1,1,-1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,1,-1,-1,1,1,-1,1,-1,-1,1,1,1,-1,-1,1,-1);
+const float signs_b[32] = float[32](-1,1,-1,1,1,-1,-1,1,1,1,-1,-1,1,-1,1,-1,-1,-1,1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,-1,1);
+const float boundaries3[7] = float[7](-1.7479,-1.0500,-0.5006,0.0,0.5006,1.0500,1.7479);
+const float boundaries4[15] = float[15](-2.4008,-1.8435,-1.4371,-1.0993,-0.7995,-0.5224,-0.2582,0.0,0.2582,0.5224,0.7995,1.0993,1.4371,1.8435,2.4008);
+const float centroids4[16] = float[16](-2.7326,-2.0690,-1.6180,-1.2562,-0.9423,-0.6568,-0.3880,-0.1284,0.1284,0.3880,0.6568,0.9423,1.2562,1.6180,2.0690,2.7326);
+
+void reduce_sum(uint lane) {
+    for (uint step = 16u; step > 0u; step >>= 1u) {
+        if (lane < step) sums[lane] += sums[lane + step];
+        barrier();
+    }
+}
+
+void forward_wht(uint lane) {
+    for (uint step = 1u; step < 32u; step <<= 1u) {
+        float a = work[lane & ~step];
+        float b = work[lane | step];
+        barrier();
+        work[lane] = (lane & step) == 0u ? a + b : a - b;
+        barrier();
+    }
+    work[lane] *= 0.17677669529663688;
+    barrier();
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint segment_size = uint(p.param3);
+    uint segment = gl_WorkGroupID.x + 512u * gl_WorkGroupID.y + 262144u * gl_WorkGroupID.z;
+    if (segment_size == 0u || segment_size % 32u != 0u || segment * segment_size >= p.ne) return;
+    uint i00, i01, i02, i03;
+    get_indices(segment * segment_size, i00, i01, i02, i03);
+    if (i00 + segment_size > p.ne00) return;
+    uint row = indices.values[src1_idx(i01, fastmod(i02, p.ne11), fastmod(i03, p.ne12), 0) + get_boffset()]
+#if B_SIZE == 64
+        .x
+#endif
+        ;
+    uint src = src0_idx(i00, i01, i02, i03) + get_aoffset();
+    uint dst = dst_idx(i00 / 32u, row, i02, i03) + get_doffset();
+    float sum = 0.0;
+    for (uint i = lane; i < segment_size; i += 32u) {
+        float v = float(source.values[src + i * p.nb00]);
+        sum += v * v;
+    }
+    sums[lane] = sum;
+    barrier();
+    reduce_sum(lane);
+    if (lane == 0u) {
+#if TQ_BITS == 3
+        scale = sqrt(sums[0] / float(segment_size)) / 1.3364;
+#else
+        scale = sqrt(sums[0] / float(segment_size)) / 1.3400;
+#endif
+        if (scale <= 0.0) scale = 1e-8;
+        inverse_scale = 1.0 / scale;
+    }
+    barrier();
+    for (uint block = 0u; block < segment_size / 32u; ++block) {
+        work[lane] = float(source.values[src + (block * 32u + lane) * p.nb00]) * signs_a[lane];
+        barrier();
+        forward_wht(lane);
+        float v = work[lane] * inverse_scale;
+        uint q = 0u;
+#if TQ_BITS == 3
+        for (uint j = 0u; j < 7u; ++j) q += v > boundaries3[j] ? 1u : 0u;
+#else
+        for (uint j = 0u; j < 15u; ++j) q += v > boundaries4[j] ? 1u : 0u;
+#endif
+        codes[lane] = q;
+#if TQ_BITS == 4
+        float residual = v - centroids4[q];
+        sums[lane] = residual * residual;
+        work[lane] = residual * signs_b[lane];
+        barrier();
+        reduce_sum(lane);
+        if (lane == 0u) {
+            residual_scale = sqrt(sums[0] / 32.0);
+            if (residual_scale <= 0.0) residual_scale = 1e-8;
+        }
+        forward_wht(lane);
+        projection[lane] = work[lane] >= 0.0 ? 1u : 0u;
+#endif
+        barrier();
+#if TQ_BITS == 3
+        uint base = (dst + block * p.nb20) * 7u;
+        if (lane < 6u) {
+            uint packed = 0u;
+            for (uint b = 0u; b < 16u; ++b) {
+                uint bit = lane * 16u + b;
+                packed |= ((codes[bit / 3u] >> (bit % 3u)) & 1u) << b;
+            }
+            output_data.values[base + lane] = uint16_t(packed);
+        }
+        if (lane == 6u) output_data.values[base + lane] = uint16_t(packHalf2x16(vec2(scale, 0.0)));
+#else
+        uint base = (dst + block * p.nb20) * 12u;
+        if (lane < 8u) {
+            uint packed = 0u;
+            for (uint j = 0u; j < 4u; ++j) packed |= codes[lane * 4u + j] << (4u * j);
+            output_data.values[base + lane] = uint16_t(packed);
+        } else if (lane < 10u) {
+            uint packed = 0u;
+            for (uint j = 0u; j < 16u; ++j) packed |= projection[(lane - 8u) * 16u + j] << j;
+            output_data.values[base + lane] = uint16_t(packed);
+        } else if (lane == 10u) {
+            output_data.values[base + lane] = uint16_t(packHalf2x16(vec2(scale, 0.0)));
+        } else if (lane == 11u) {
+            output_data.values[base + lane] = uint16_t(packHalf2x16(vec2(residual_scale, 0.0)));
+        }
+#endif
+        barrier();
+    }
+}

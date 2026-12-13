@@ -33,6 +33,61 @@ layout (binding = 2) readonly buffer V_PACKED_IQ4_NL { block_iq4_nl_packed16 dat
 layout (binding = 1) readonly buffer K_PACKED_BF16 { u16vec4 data[]; } k_packed_bf16;
 layout (binding = 2) readonly buffer V_PACKED_BF16 { u16vec4 data[]; } v_packed_bf16;
 
+layout (binding = 1) readonly buffer K_PACKED_TQ { uint16_t data[]; } k_packed_tq;
+layout (binding = 2) readonly buffer V_PACKED_TQ { uint16_t data[]; } v_packed_tq;
+
+const float tq3_centroids[8] = float[8](-2.1519, -1.3439, -0.7560, -0.2451, 0.2451, 0.7560, 1.3439, 2.1519);
+const float tq4_centroids[16] = float[16](-2.7326, -2.0690, -1.6180, -1.2562, -0.9423, -0.6568, -0.3880, -0.1284,
+                                           0.1284, 0.3880, 0.6568, 0.9423, 1.2562, 1.6180, 2.0690, 2.7326);
+const float tq_signs_a[32] = float[32](1,-1,1,1,-1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,1,-1,-1,1,1,-1,1,-1,-1,1,1,1,-1,-1,1,-1);
+const float tq_signs_b[32] = float[32](-1,1,-1,1,1,-1,-1,1,1,1,-1,-1,1,-1,1,-1,-1,-1,1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,-1,1);
+
+void tq_inverse(inout float x[32], bool signs_b) {
+    for (uint step = 1u; step < 32u; step <<= 1u) {
+        for (uint i = 0u; i < 32u; i += 2u * step) {
+            for (uint j = i; j < i + step; ++j) {
+                float a = x[j], b = x[j + step];
+                x[j] = a + b;
+                x[j + step] = a - b;
+            }
+        }
+    }
+    for (uint i = 0u; i < 32u; ++i) {
+        x[i] *= 0.17677669529663688 * (signs_b ? tq_signs_b[i] : tq_signs_a[i]);
+    }
+}
+
+#define FA_DEQUANT4_TQ3(BUF) { \
+    uint base = (a_offset + ib) * 7u; \
+    float d = unpackHalf2x16(uint(BUF.data[base + 6u])).x; \
+    float r[32]; \
+    for (uint j = 0u; j < 32u; ++j) { \
+        uint bit = j * 3u, word = bit / 16u, shift = bit % 16u; \
+        uint q = uint(BUF.data[base + word]) >> shift; \
+        if (shift > 13u) q |= uint(BUF.data[base + word + 1u]) << (16u - shift); \
+        r[j] = tq3_centroids[q & 7u] * d; \
+    } \
+    tq_inverse(r, false); \
+    return FLOAT_TYPEV4(r[iqs], r[iqs + 1u], r[iqs + 2u], r[iqs + 3u]); \
+}
+
+#define FA_DEQUANT4_TQ4(BUF) { \
+    uint base = (a_offset + ib) * 12u; \
+    float d = unpackHalf2x16(uint(BUF.data[base + 10u])).x; \
+    float dj = unpackHalf2x16(uint(BUF.data[base + 11u])).x; \
+    uint bits = uint(BUF.data[base + 8u]) | (uint(BUF.data[base + 9u]) << 16u); \
+    float r[32], rr[32]; \
+    for (uint j = 0u; j < 32u; ++j) { \
+        uint q = (uint(BUF.data[base + j / 4u]) >> (4u * (j % 4u))) & 15u; \
+        r[j] = d * tq4_centroids[q]; \
+        rr[j] = (((bits >> j) & 1u) != 0u ? 1.0 : -1.0) * d * dj * 1.2533141373155001; \
+    } \
+    tq_inverse(rr, true); \
+    for (uint j = 0u; j < 32u; ++j) r[j] += rr[j]; \
+    tq_inverse(r, false); \
+    return FLOAT_TYPEV4(r[iqs], r[iqs + 1u], r[iqs + 2u], r[iqs + 3u]); \
+}
+
 layout (binding = 1) readonly buffer K_PACKED_KITTY { uint data[]; } k_packed_kitty;
 
 #define FA_DEQUANT4_KITTY(BUF) {                                                         \
@@ -190,6 +245,8 @@ FLOAT_TYPEV4 dequantize4_ctx(uint ib, uint iqs, uint a_offset, uint binding_idx,
                              uint kitty_heads, uint kitty_head) {
     if (binding_idx == BINDING_IDX_K) {
         switch (FaTypeK) {
+            case GGML_TYPE_TQ3_0: FA_DEQUANT4_TQ3(k_packed_tq)
+            case GGML_TYPE_TQ4_0: FA_DEQUANT4_TQ4(k_packed_tq)
             case GGML_TYPE_KITTY: FA_DEQUANT4_KITTY(k_packed_kitty)
             case GGML_TYPE_F32:  FA_DEQUANT4_F32 (k_packed_f32)
             case GGML_TYPE_Q4_0: FA_DEQUANT4_Q4_0(k_packed_q4_0)
@@ -202,6 +259,8 @@ FLOAT_TYPEV4 dequantize4_ctx(uint ib, uint iqs, uint a_offset, uint binding_idx,
         }
     } else {
         switch (FaTypeV) {
+            case GGML_TYPE_TQ3_0: FA_DEQUANT4_TQ3(v_packed_tq)
+            case GGML_TYPE_TQ4_0: FA_DEQUANT4_TQ4(v_packed_tq)
             case GGML_TYPE_F32:  FA_DEQUANT4_F32 (v_packed_f32)
             case GGML_TYPE_Q4_0: FA_DEQUANT4_Q4_0(v_packed_q4_0)
             case GGML_TYPE_Q4_1: FA_DEQUANT4_Q4_1(v_packed_q4_1)
